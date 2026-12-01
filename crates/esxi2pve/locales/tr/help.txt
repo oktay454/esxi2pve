@@ -8,8 +8,11 @@ Kullanım:
 Yöntem: offline | live-clone | snapshot-iterative | live-mirror
 (snapshot-delta, snapshot-iterative için takma addır.)
 
-plan: salt okunur keşif ve SSHFS/SFTP bağlantı denetimi yapar; VM değiştirmez.
+plan: VM'leri sorgular ve seçilen salt okunur kaynak erişimini denetler.
 migrate: aktarımı uygular. Başlangıç ve geçiş onayı sorar; --yes ile kabul edilir.
+İş sonunda alınan snapshotlar birleştirilir ve kaynak kilidi bırakılır.
+Başarısız aktarımda bu işin hedef VM'si, hedefteki yeni yazmalarla birlikte silinir.
+Disk göstergesi aktarılan miktarı, toplamı ve ortalama hızı gösterir.
 
   --yes                     Başlangıç/geçiş onaylarını kabul et
   --start                   Hedefi başlat; sağlık denetimi zorunlu
@@ -25,6 +28,8 @@ migrate: aktarımı uygular. Başlangıç ve geçiş onayı sorar; --yes ile kab
   --ssh-port PORT           SSH portu (22)
   --ssh-key DOSYA           Mevcut SSH anahtarı; başarısızsa terminalde parola
   --known-hosts DOSYA       Önceden doğrulanmış SSH sunucu anahtarları
+  --source-backend sshfs|san  Kaynak disk erişimi (sshfs)
+  --san-lun WWID            PVE dm-multipath WWID'si, her LUN için tekrarlayın
   --shutdown-timeout SN     Düzenli kapanış sınırı (600); zorla kapatma yok
   --command-timeout SN      Harici komut başına zaman sınırı (86400)
   --io-max-depth N          Uyarlanabilir kaynak okuma derinliği sınırı, 1..64 (16)
@@ -46,6 +51,8 @@ migrate: aktarımı uygular. Başlangıç ve geçiş onayı sorar; --yes ile kab
 
 Hedef PVE üzerinde root gerekir. Kaynak silinmez veya otomatik geri açılmaz.
 Live Mirror --start, --health-tcp ve --staging-storage gerektirir.
+SAN erişimi snapshot-iterative ve --delta-engine qemu gerektirir.
+SAN için plan ve migrate kaynak aygıtlarını geçici olarak salt okunur yapar.
 Eksik paketler listelenir; otomatik kurulum yapılmaz.
 
 Dil seçimi: ESXI2PVE_LANG > LC_ALL > LC_MESSAGES > LANG.

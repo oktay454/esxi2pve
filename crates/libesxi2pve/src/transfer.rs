@@ -432,7 +432,7 @@ fn commit_stage(
 				retries.sync_all()?;
 				ensure(
 					retry_count <= MAX_RETRIES,
-					tr!("Doğrulama tekrar sınırı aşıldı; hedef korunuyor"),
+					tr!("Doğrulama tekrar sınırı aşıldı"),
 				)?;
 				let (reply, receiver) = mpsc::sync_channel(1);
 				send_event(
@@ -513,7 +513,7 @@ fn commit_stage(
 				retries.sync_all()?;
 				ensure(
 					second_hash == chunk.hash,
-					tr!("İkinci disk doğrulaması başarısız; hedef korunuyor"),
+					tr!("İkinci disk doğrulaması başarısız"),
 				)?;
 				attempt = 1;
 			}
@@ -725,7 +725,7 @@ fn copy_inner(
 									&& retry_queue.is_empty() && reserved == 0
 									&& report.verified_bytes == planned
 									&& report.verified_chunks == chunks,
-								tr!("Aktarım kapsamı tamamlanmadı; hedef korunuyor"),
+								tr!("Aktarım kapsamı tamamlanmadı"),
 							)?;
 							report.elapsed_seconds = started.elapsed().as_secs_f64();
 							report.peak_in_flight = reader.peak_pending;

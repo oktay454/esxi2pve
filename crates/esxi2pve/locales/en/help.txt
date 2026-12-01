@@ -8,8 +8,11 @@ Usage:
 Methods: offline | live-clone | snapshot-iterative | live-mirror
 (snapshot-delta is an alias for snapshot-iterative.)
 
-plan: read-only inspection and SSHFS/SFTP connection check; does not modify VMs.
+plan: query VMs and validate the selected read-only source access.
 migrate: perform migration. Prompts at startup and cutover; --yes accepts both.
+At job end, the application consolidates its snapshots and releases its source lock.
+A failed transfer deletes the target created by the job, including new writes on it.
+Disk progress shows the amount copied, total and average throughput.
 
   --yes                     Accept startup and cutover confirmations
   --start                   Start the target; requires a health check
@@ -25,6 +28,8 @@ migrate: perform migration. Prompts at startup and cutover; --yes accepts both.
   --ssh-port PORT           SSH port (22)
   --ssh-key FILE            Existing SSH key; prompts for password on failure
   --known-hosts FILE        Previously verified SSH host keys
+  --source-backend sshfs|san  Source disk access (sshfs)
+  --san-lun WWID            PVE dm-multipath WWID, repeat for each LUN
   --shutdown-timeout SEC    Graceful shutdown timeout (600); no forced power-off
   --command-timeout SEC     Timeout per external command (86400)
   --io-max-depth N          Adaptive source read depth ceiling, 1..64 (16)
@@ -46,6 +51,8 @@ migrate: perform migration. Prompts at startup and cutover; --yes accepts both.
 
 Run as root on the target PVE node. The source is not deleted or restarted.
 Live Mirror requires --start, --health-tcp and --staging-storage.
+SAN access requires snapshot-iterative and --delta-engine qemu.
+SAN plan and migrate temporarily set source devices to read-only.
 Missing packages are listed; they are not installed automatically.
 
 Language: ESXI2PVE_LANG > LC_ALL > LC_MESSAGES > LANG.

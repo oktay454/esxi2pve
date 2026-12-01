@@ -30,9 +30,11 @@ esxi2pve migrate --method snapshot-iterative \
 
 The migration prompts before source shutdown. Without `--start`, the target remains powered off. A TCP health check is required when using `--start`. Live Mirror also requires separate local staging storage.
 
+`snapshot-iterative` can read VMFS5/VMFS6 VMDKs over FC using `--source-backend san --san-lun WWID`. Repeat `--san-lun` for each required dm-multipath LUN on PVE. Both `plan` and `migrate` temporarily protect matched devices as read-only and restore their original access flags on exit. [SAN usage example](https://github.com/oktay454/esxi2pve/blob/main/README.md#san-source-access-over-fibre-channel).
+
 Select messages using `ESXI2PVE_LANG > LC_ALL > LC_MESSAGES > LANG`. Turkish locales select Turkish; other values fall back to English. For example: `ESXI2PVE_LANG=en esxi2pve --help`.
 
-Logs are stored under `/var/log/esxi2pve` and job state under `/var/lib/esxi2pve`. On failure, inspect `RECOVERY.txt`, `state.json` and command output. Do not start source and target simultaneously. No automatic resume or source restart is performed.
+The terminal shows copied and total data and average throughput per disk. Delta progress counts verified bytes. Logs are stored under `/var/log/esxi2pve` and job state under `/var/lib/esxi2pve`. At job end the application consolidates its own snapshots and releases the source lock. On transfer failure it deletes the target it created along with writes made after startup. Check `RECOVERY.txt`, `state.json` and command output for cleanup results.
 
 See the [full operational guide](https://github.com/oktay454/esxi2pve/blob/main/README.md) for compatibility limits, storage requirements, static builds and recovery procedures.
 

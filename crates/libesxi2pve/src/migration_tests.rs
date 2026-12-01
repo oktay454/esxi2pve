@@ -7,8 +7,15 @@ struct FakeEsxi {
 	vmx: String,
 	current: String,
 	power: bool,
-	snapshots: Vec<String>,
+	snapshots: Vec<(u32, String)>,
+	target_marker: Option<String>,
+	target_locked: bool,
+	target_running: bool,
+	target_attached: bool,
+	san_read_only: bool,
 	fail: String,
+	cleanup_fail: String,
+	fail_timed_out: bool,
 	seen: Vec<String>,
 }
 impl FakeEsxi {
@@ -49,7 +56,7 @@ impl FakeEsxi {
 		)?;
 		Ok(process::CommandOutput {
 			code,
-			timed_out: false,
+			timed_out: code == 124,
 		})
 	}
 }
@@ -62,30 +69,117 @@ impl CommandExecutor for FakeEsxi {
 	) -> Result<process::CommandOutput> {
 		let command = format!("{} {}", spec.program, spec.args.join(" "));
 		self.seen.push(command.clone());
-		if !self.fail.is_empty() && command.contains(&self.fail) {
-			return self.reply(stdout, stderr, "", 70);
+		if (!self.fail.is_empty() && command.contains(&self.fail))
+			|| (!self.cleanup_fail.is_empty() && command.contains(&self.cleanup_fail))
+		{
+			let code = if self.fail_timed_out { 124 } else { 70 };
+			return self.reply(stdout, stderr, "", code);
 		}
 		if spec.program == "qemu-img" || spec.program == "qemu-nbd" || spec.program == "kill" {
 			return ProcessExecutor.execute(spec, stdout, stderr);
+		}
+		if spec.program == "blockdev" {
+			assert!(fs::read_link(&spec.args[1])?.ends_with("fake-san.img"));
+			let output = match spec.args[0].as_str() {
+				"--getro" => {
+					if self.san_read_only {
+						"1\n"
+					} else {
+						"0\n"
+					}
+				}
+				"--setro" => {
+					self.san_read_only = true;
+					""
+				}
+				"--setrw" => {
+					self.san_read_only = false;
+					""
+				}
+				option => panic!("unexpected blockdev invocation: {option}"),
+			};
+			return self.reply(stdout, stderr, output, 0);
 		}
 		if spec.program == "pvesm" {
 			match spec.args[0].as_str() {
 			"status"=>return self.reply(stdout,stderr,"Name Type Status Total Used Available %\nlocal-lvm lvmthin active 999999999 0 999999999 0\nlocal dir active 999999999 0 999999999 0\n",0),
 			"alloc"=>{File::create(&self.target)?.set_len(8*1024*1024)?;return self.reply(stdout,stderr,"successfully created 'local-lvm:vm-100-disk-0'\n",0);},
-			"path"=>return self.reply(stdout,stderr,&self.target.to_string_lossy(),0),_=>{}
+			"path"=>return self.reply(stdout,stderr,&self.target.to_string_lossy(),0),
+			"list" => {
+				let mut list = String::from("Volid Format Type Size VMID\n");
+				if self.target.is_file() { list.push_str("local-lvm:vm-100-disk-0 raw images 8388608 100\n"); }
+				return self.reply(stdout, stderr, &list, 0);
+			}
+			"free" => {
+				assert_eq!(spec.args[1], "local-lvm:vm-100-disk-0");
+				fs::remove_file(&self.target)?;
+				return self.reply(stdout, stderr, "", 0);
+			}
+			_=>{}
 		}
+		}
+		if spec.program == "pvenode" {
+			assert_eq!(&spec.args[..2], ["task", "list"]);
+			return self.reply(stdout, stderr, "[]", 0);
 		}
 		if spec.program == "qm" {
-			return self.reply(
-				stdout,
-				stderr,
-				if spec.args[0] == "status" {
-					"status: running\n"
-				} else {
-					""
-				},
-				0,
-			);
+			let output = match spec.args[0].as_str() {
+				"create" => {
+					assert!(self.target_marker.is_none());
+					let desc = spec
+						.args
+						.windows(2)
+						.find(|pair| pair[0] == "--description")
+						.unwrap();
+					self.target_marker = Some(desc[1].clone());
+					String::new()
+				}
+				"list" if self.target_marker.is_some() => {
+					"VMID NAME STATUS\n100 guest stopped\n".into()
+				}
+				"config" => {
+					let desc = self.target_marker.as_deref().unwrap();
+					let lock = if self.target_locked {
+						"lock: migrate\n"
+					} else {
+						""
+					};
+					format!("description: {desc}\n{lock}")
+				}
+				"set" => {
+					self.target_locked |= spec.args.iter().any(|arg| arg == "--lock");
+					self.target_attached |= spec.args.iter().any(|arg| arg == "--scsi0");
+					String::new()
+				}
+				"unlock" => {
+					self.target_locked = false;
+					String::new()
+				}
+				"start" => {
+					self.target_running = true;
+					String::new()
+				}
+				"stop" => {
+					assert!(!self.target_locked);
+					self.target_running = false;
+					String::new()
+				}
+				"status" if self.target_running => "status: running\n".into(),
+				"status" => "status: stopped\n".into(),
+				"destroy" => {
+					assert!(
+						self.target_marker.is_some() && !self.target_locked && !self.target_running
+					);
+					assert!(!spec.args.iter().any(|arg| arg == "--skiplock"));
+					self.target_marker = None;
+					if self.target_attached && self.target.is_file() {
+						fs::remove_file(&self.target)?;
+					}
+					String::new()
+				}
+				_ => String::new(),
+			};
+			return self.reply(stdout, stderr, &output, 0);
 		}
 		if spec.program == "sshfs" || spec.program == "fusermount3" {
 			return self.reply(stdout, stderr, "", 0);
@@ -110,16 +204,20 @@ impl CommandExecutor for FakeEsxi {
 						self.power = false;
 						String::new()
 					}
-					"vmsvc/snapshot.get" => self
-						.snapshots
-						.iter()
-						.enumerate()
-						.map(|(i, name)| {
-							format!("Snapshot Name : {name}\nSnapshot Id : {}\n", i + 1)
-						})
-						.collect(),
+					"vmsvc/get.tasklist" => "(ManagedObjectReference) []\n".into(),
+					"vmsvc/snapshot.get" => {
+						let rows = self
+							.snapshots
+							.iter()
+							.map(|(id, name)| {
+								format!("--Snapshot Name : {name}\n--Snapshot Id : {id}\n")
+							})
+							.collect::<String>();
+						format!("Get Snapshot:\n{rows}")
+					}
 					"vmsvc/snapshot.create" => {
-						self.snapshots.push(a[3].clone());
+						self.snapshots
+							.push((self.snapshots.len() as u32 + 1, a[3].clone()));
 						let parent = self.actual(&self.current);
 						let relative = format!("snap{}.vmdk", self.snapshots.len());
 						let child = parent.parent().unwrap().join(&relative);
@@ -150,9 +248,32 @@ impl CommandExecutor for FakeEsxi {
 						fs::write(self.actual(&self.vmx), vmx)?;
 						String::new()
 					}
+					"vmsvc/snapshot.remove" => {
+						assert_eq!(a[4], "0");
+						let id = a[3].parse().unwrap();
+						let i = self
+							.snapshots
+							.iter()
+							.position(|(existing, _)| *existing == id)
+							.unwrap();
+						self.snapshots.remove(i);
+						if self.snapshots.is_empty() {
+							self.current = "/vmfs/volumes/ds/vm/base.vmdk".into();
+							fs::write(self.actual(&self.vmx), vmx_text("base.vmdk"))?;
+						}
+						String::new()
+					}
 					_ => return Err(Error(format!("Sahte ESXi komutu eksik: {a:?}"))),
 				},
-				Some("mkdir" | "rmdir") => String::new(),
+				Some("mkdir" | "rmdir") => {
+					let path = self.actual(&a[1]);
+					let result = if a[0] == "mkdir" {
+						fs::create_dir(path)
+					} else {
+						fs::remove_dir(path)
+					};
+					return self.reply(stdout, stderr, "", i32::from(result.is_err()));
+				}
 				Some("cat") => fs::read_to_string(self.actual(&a[1]))?,
 				Some("readlink") => a[2].clone(),
 				Some("esxcli") => {
@@ -242,7 +363,14 @@ impl Fixture {
 			current: "/vmfs/volumes/ds/vm/base.vmdk".into(),
 			power: method != Method::Offline,
 			snapshots: Vec::new(),
+			target_marker: None,
+			target_locked: false,
+			target_running: false,
+			target_attached: false,
+			san_read_only: false,
 			fail: String::new(),
+			cleanup_fail: String::new(),
+			fail_timed_out: false,
 			seen: Vec::new(),
 		};
 		let mut e = Engine::new(cfg, fake, None).unwrap();
@@ -272,6 +400,16 @@ impl Fixture {
 			root,
 			_language: language,
 		}
+	}
+	fn perform_connected(&mut self) -> Result<()> {
+		let result = self.engine.perform_connected();
+		self.engine.finish(result)
+	}
+	fn source_lock_dir(&self) -> PathBuf {
+		self.engine.journal.executor.actual(&format!(
+			"{}/.esxi2pve.lock",
+			self.engine.vmx.rsplit_once('/').unwrap().0
+		))
 	}
 	fn compare(&mut self) {
 		let source = self.engine.local(&self.engine.paths()[0]).unwrap();
@@ -511,7 +649,7 @@ fn sshfs_failure_precedes_any_source_lock_or_target_creation() {
 fn plan_checks_transport_then_unmounts_without_changing_vm() {
 	let mut f = Fixture::new(Method::SnapshotIterative);
 	f.engine.cfg.execute = false;
-	f.engine.perform_connected().unwrap();
+	f.perform_connected().unwrap();
 	assert_eq!(f.engine.journal.phase, "planned");
 	assert!(f.engine.mount_attempted);
 	assert!(!f.engine.mount_established);
@@ -527,17 +665,307 @@ fn plan_checks_transport_then_unmounts_without_changing_vm() {
 		|| s.contains("power.shutdown")
 		|| s.contains("'mkdir'")));
 }
+
 #[test]
-fn failed_target_create_retains_attempt_and_mount_state() {
+fn plan_and_migrate_restore_san_mode_on_success_and_failure() {
+	for (execute, success) in [(false, true), (false, false), (true, true), (true, false)] {
+		let mut f = Fixture::new(Method::SnapshotIterative);
+		let path = f.root.join("fake-san.img");
+		File::create(&path).unwrap();
+		f.engine.cfg.execute = execute;
+		f.engine.cfg.source_backend = SourceBackend::San;
+		f.engine.san = Some(
+			San::mode_fixture(
+				&path,
+				"3600000000000000000000000000000a1",
+				&f.root.join("san-locks"),
+			)
+			.unwrap(),
+		);
+		f.engine
+			.san
+			.as_mut()
+			.unwrap()
+			.protect(&mut f.engine.journal)
+			.unwrap();
+		assert!(f.engine.journal.executor.san_read_only);
+		let transfer = if success {
+			Ok(())
+		} else {
+			Err(Error("injected transfer failure".into()))
+		};
+		assert_eq!(f.engine.finish(transfer).is_ok(), success);
+		assert!(!f.engine.journal.executor.san_read_only);
+		assert!(f.engine.san.is_none());
+	}
+}
+#[test]
+fn failed_target_create_releases_source_lock_and_records_attempt() {
 	let mut f = Fixture::new(Method::SnapshotIterative);
 	f.engine.journal.executor.fail = "qm create ".into();
-	assert!(f.engine.perform_connected().is_err());
+	let error = f.perform_connected().unwrap_err();
+	assert!(error.to_string().contains("injected test failure"));
 	assert_eq!(f.engine.journal.phase, "target_creation");
-	assert!(f.engine.create_attempted && f.engine.mount_established && f.engine.source_lock_held);
+	assert!(f.engine.create_attempted && !f.engine.mount_established);
+	assert!(!f.source_lock_dir().exists());
 	assert!(!f.engine.created && !f.engine.start_attempted);
 	let note = process::read_text(&f.engine.journal.dir.join("RECOVERY.txt")).unwrap();
 	assert!(note.contains("Hedef oluşturma komutu denendi: EVET"));
+	assert!(note.contains("Kaynak kilidini bırakma komutu denendi: EVET"));
 	assert!(!note.contains("hedef VM oluşturma aşamasına ulaşmadı"));
+	let state = json::parse(&process::read_text(&f.engine.journal.dir.join("state.json")).unwrap())
+		.unwrap();
+	assert!(matches!(
+		state.get("source_lock_held"),
+		Ok(Value::Bool(false))
+	));
+	let resources = process::read_text(&f.engine.journal.dir.join("resources.jsonl")).unwrap();
+	assert!(
+		resources.contains("source-lock-acquired") && resources.contains("source-lock-released")
+	);
+}
+
+#[test]
+fn existing_source_lock_is_not_released_by_the_job_that_failed_to_acquire_it() {
+	let mut f = Fixture::new(Method::SnapshotIterative);
+	let lock = f.source_lock_dir();
+	fs::create_dir(&lock).unwrap();
+	assert!(f.perform_connected().is_err());
+	assert_eq!(f.engine.journal.phase, "source_lock");
+	assert!(!f.engine.source_lock_held && !f.engine.create_attempted);
+	assert!(lock.is_dir());
+	assert!(
+		!f.engine
+			.journal
+			.executor
+			.seen
+			.iter()
+			.any(|s| s.contains("'rmdir'"))
+	);
+}
+
+#[test]
+fn copy_failure_removes_snapshot_and_target_disks_then_releases_source_lock() {
+	let mut f = Fixture::new(Method::SnapshotIterative);
+	f.engine.journal.executor.fail = "qemu-img convert ".into();
+	assert!(f.perform_connected().is_err());
+	assert_eq!(f.engine.journal.phase, "online_precopy");
+	assert!(f.engine.journal.executor.power);
+	assert!(f.engine.journal.executor.snapshots.is_empty());
+	assert!(f.engine.journal.executor.target_marker.is_none());
+	assert!(!f.engine.journal.executor.target.exists());
+	assert!(!f.source_lock_dir().exists());
+	let commands = &f.engine.journal.executor.seen;
+	let unlock = commands
+		.iter()
+		.position(|s| s.starts_with("qm unlock"))
+		.unwrap();
+	let destroy = commands
+		.iter()
+		.position(|s| s.starts_with("qm destroy"))
+		.unwrap();
+	let snapshot = commands
+		.iter()
+		.position(|s| s.contains("vmsvc/snapshot.remove"))
+		.unwrap();
+	let release = commands.iter().position(|s| s.contains("'rmdir'")).unwrap();
+	assert!(unlock < destroy && destroy < snapshot && snapshot < release);
+}
+
+#[test]
+fn uncertain_source_changes_and_nbd_start_still_release_source_lock() {
+	for (method, command, phase) in [
+		(
+			Method::SnapshotIterative,
+			"vmsvc/snapshot.create",
+			"target_creation",
+		),
+		(
+			Method::SnapshotIterative,
+			"'vmkfstools' '-i'",
+			"online_precopy",
+		),
+		(Method::Offline, "vmsvc/power.shutdown", "source_shutdown"),
+		(
+			Method::SnapshotIterative,
+			"qemu-nbd ",
+			"snapshot_final_replay",
+		),
+	] {
+		let mut f = Fixture::new(method);
+		f.engine.journal.executor.power = true;
+		f.engine.journal.executor.fail = command.into();
+		f.engine.journal.executor.fail_timed_out = true;
+		let error = f.perform_connected().unwrap_err();
+		assert!(error.to_string().contains("(124)"), "{command}: {error}");
+		assert_eq!(f.engine.journal.phase, phase);
+		assert!(!f.source_lock_dir().exists());
+		assert!(f.engine.source_lock_release_attempted);
+		assert!(f.engine.target_destroyed);
+	}
+}
+
+#[test]
+fn failed_target_start_destroys_target_and_releases_source_lock() {
+	let mut f = Fixture::new(Method::Offline);
+	f.engine.cfg.start = true;
+	f.engine.journal.executor.fail = "qm start ".into();
+	assert!(f.perform_connected().is_err());
+	assert!(f.engine.start_attempted);
+	assert!(f.engine.target_destroyed);
+	assert!(!f.source_lock_dir().exists());
+}
+
+#[test]
+fn uncertain_source_lock_release_is_not_retried() {
+	let mut f = Fixture::new(Method::Offline);
+	f.engine.journal.executor.fail = "'rmdir'".into();
+	f.engine.journal.executor.fail_timed_out = true;
+	let error = f.perform_connected().unwrap_err();
+	assert!(error.to_string().contains("(124)"));
+	assert_eq!(f.engine.journal.phase, "cleanup");
+	assert!(f.engine.transfer_verified && !f.engine.target_destroyed);
+	assert!(f.engine.source_lock_held && f.engine.source_lock_release_attempted);
+	assert_eq!(
+		f.engine
+			.journal
+			.executor
+			.seen
+			.iter()
+			.filter(|s| s.contains("'rmdir'"))
+			.count(),
+		1
+	);
+}
+
+#[test]
+fn successful_migration_consolidates_its_snapshots_newest_first() {
+	let mut f = Fixture::new(Method::SnapshotIterative);
+	f.engine.cfg.iterations = 1;
+	f.perform_connected().unwrap();
+	assert_eq!(f.engine.journal.phase, "completed");
+	assert!(f.engine.transfer_verified && f.engine.snapshots_cleaned);
+	assert!(f.engine.journal.executor.snapshots.is_empty());
+	assert!(f.engine.journal.executor.target_marker.is_some());
+	assert!(!f.source_lock_dir().exists());
+	let removals: Vec<_> = f
+		.engine
+		.journal
+		.executor
+		.seen
+		.iter()
+		.filter(|s| s.contains("vmsvc/snapshot.remove"))
+		.collect();
+	assert_eq!(removals.len(), 2);
+	assert!(removals[0].ends_with("'1' '2' '0'") && removals[1].ends_with("'1' '1' '0'"));
+}
+
+#[test]
+fn a_cleanup_failure_does_not_prevent_other_cleanup_steps() {
+	for (cleanup_failure, target_destroyed, snapshots_cleaned) in [
+		("vmsvc/snapshot.remove", true, false),
+		("qm destroy ", false, true),
+	] {
+		let mut f = Fixture::new(Method::SnapshotIterative);
+		f.engine.journal.executor.fail = "qemu-img convert ".into();
+		f.engine.journal.executor.cleanup_fail = cleanup_failure.into();
+		let error = f.perform_connected().unwrap_err().to_string();
+		assert!(
+			error.contains("qemu-img") && error.contains("Temizlik tamamlanamadı"),
+			"{error}"
+		);
+		assert_eq!(f.engine.target_destroyed, target_destroyed);
+		assert_eq!(f.engine.snapshots_cleaned, snapshots_cleaned);
+		assert!(!f.source_lock_dir().exists());
+	}
+}
+
+#[test]
+fn a_foreign_target_is_never_unlocked_or_removed() {
+	let mut f = Fixture::new(Method::Offline);
+	f.engine.journal.executor.fail = "qm create ".into();
+	f.engine.journal.executor.target_marker = Some("different job".into());
+	f.engine.journal.executor.target_locked = true;
+	let error = f.perform_connected().unwrap_err().to_string();
+	assert!(
+		error.contains("PVE hedefi bu işe ait olarak doğrulanamadı"),
+		"{error}"
+	);
+	assert!(
+		!f.engine
+			.journal
+			.executor
+			.seen
+			.iter()
+			.any(|s| s.starts_with("qm unlock")
+				|| s.starts_with("qm stop")
+				|| s.starts_with("qm destroy"))
+	);
+	assert!(!f.source_lock_dir().exists());
+}
+
+#[test]
+fn a_target_created_before_the_create_response_was_lost_is_removed() {
+	let mut f = Fixture::new(Method::Offline);
+	f.engine.journal.executor.fail = "qm create ".into();
+	f.engine.journal.executor.fail_timed_out = true;
+	f.engine.journal.executor.target_marker = Some(f.engine.target_marker());
+	let error = f.perform_connected().unwrap_err().to_string();
+	assert!(error.contains("(124)"), "{error}");
+	assert!(f.engine.target_destroyed);
+	assert!(f.engine.journal.executor.target_marker.is_none());
+	assert!(!f.source_lock_dir().exists());
+}
+
+#[test]
+fn snapshot_cleanup_uses_create_intent_and_preserves_foreign_snapshots() {
+	let mut f = Fixture::new(Method::SnapshotIterative);
+	f.engine.journal.executor.fail = "qemu-img convert ".into();
+	let result = f.engine.perform_connected();
+	assert!(result.is_err());
+	f.engine.snapshots[0].1 = None;
+	f.engine
+		.journal
+		.executor
+		.snapshots
+		.push((19, "backup".into()));
+	assert!(f.engine.finish(result).is_err());
+	assert!(f.engine.snapshots_cleaned && f.engine.target_destroyed);
+	assert_eq!(
+		f.engine.journal.executor.snapshots,
+		vec![(19, "backup".into())]
+	);
+	assert!(!f.source_lock_dir().exists());
+}
+
+#[test]
+fn a_failed_running_mirror_is_stopped_before_its_source_access_is_removed() {
+	let mut f = Fixture::new(Method::LiveMirror);
+	f.engine.create_attempted = true;
+	f.engine.start_attempted = true;
+	f.engine.mount_established = true;
+	f.engine.journal.executor.target_marker = Some(f.engine.target_marker());
+	f.engine.journal.executor.target_running = true;
+	f.engine.journal.executor.target_locked = true;
+	assert!(f.engine.finish(Err(Error("mirror failed".into()))).is_err());
+	let commands = &f.engine.journal.executor.seen;
+	let unlock = commands
+		.iter()
+		.position(|s| s.starts_with("qm unlock"))
+		.unwrap();
+	let stop = commands
+		.iter()
+		.position(|s| s.starts_with("qm stop"))
+		.unwrap();
+	let destroy = commands
+		.iter()
+		.position(|s| s.starts_with("qm destroy"))
+		.unwrap();
+	let unmount = commands
+		.iter()
+		.position(|s| s.starts_with("fusermount3"))
+		.unwrap();
+	assert!(unlock < stop && stop < destroy && destroy < unmount);
 }
 
 #[test]

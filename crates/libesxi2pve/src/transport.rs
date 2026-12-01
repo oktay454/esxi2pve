@@ -197,12 +197,20 @@ mod tests {
 				temp.0.join("mount").to_str().unwrap(),
 			])
 			.env("PATH", &temp.0)
+			.env("LC_ALL", "C")
 			.output()
 			.expect("sshfs gerekli; paket kurulmadı");
 		let stderr = String::from_utf8_lossy(&result.stderr);
 		assert!(!result.status.success());
 		assert!(stderr.contains("failed to execute ''ssh''"), "{stderr}");
-		assert!(stderr.contains("Connection reset by peer"), "{stderr}");
+		// İş parçalarının sırası, hata görüldüğünde borunun hangi ucuna erişildiğini değiştirir.
+		assert!(
+			stderr.lines().any(|line| matches!(
+				line,
+				"read: Connection reset by peer" | "write: Broken pipe"
+			)),
+			"{stderr}"
+		);
 	}
 }
 

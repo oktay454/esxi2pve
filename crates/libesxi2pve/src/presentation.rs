@@ -96,6 +96,7 @@ pub fn phase_label(phase: &str) -> String {
 		"source_connection" => tr!("ESXi bağlantısı"),
 		"source_inspection" => tr!("Kaynak inceleme"),
 		"source_mount" => tr!("Kaynak disk erişimi"),
+		"source_san_discovery" => tr!("SAN kaynak keşfi"),
 		"source_lock" => tr!("Kaynak kilidi"),
 		"target_creation" => tr!("Hedef oluşturma"),
 		"online_precopy" => tr!("Çevrimiçi ön kopya"),
@@ -220,7 +221,7 @@ impl Console {
 		if self.verbose {
 			return;
 		}
-		if current != 1
+		if current > 1
 			&& current != total
 			&& self
 				.last_progress
@@ -234,6 +235,9 @@ impl Console {
 		} else {
 			current as f64 * 100.0 / total as f64
 		};
+		self.copy_progress(epoch, phase, percent, message);
+	}
+	pub fn copy_progress(&mut self, epoch: u64, phase: &str, percent: f64, message: &str) {
 		let percent = match crate::i18n::current_language() {
 			Language::Turkish => format!("%{percent:.1}").replace('.', ","),
 			Language::English => format!("{percent:.1}%"),

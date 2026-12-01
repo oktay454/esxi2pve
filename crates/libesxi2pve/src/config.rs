@@ -1,5 +1,5 @@
 use crate::{Result, ensure};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -32,6 +32,39 @@ pub enum DeltaEngine {
 	Qemu,
 	Clone,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceBackend {
+	#[default]
+	Sshfs,
+	San,
+}
+impl SourceBackend {
+	pub fn parse(value: &str) -> Result<Self> {
+		match value {
+			"sshfs" => Ok(Self::Sshfs),
+			"san" => Ok(Self::San),
+			_ => Err(crate::Error(tr!("--source-backend sshfs|san olmalı"))),
+		}
+	}
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Sshfs => "sshfs",
+			Self::San => "san",
+		}
+	}
+}
+
+/// dm-multipath WWID'si. İlk karakter SCSI VPD 0x83 tanımlayıcı türüdür.
+pub(crate) fn san_wwid(value: &str) -> Option<String> {
+	let (kind, hex) = value.split_at_checked(1)?;
+	let length_ok = match kind {
+		"3" => matches!(hex.len(), 16 | 32),
+		"2" => matches!(hex.len(), 16 | 24 | 32),
+		_ => false,
+	};
+	(length_ok && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| value.to_ascii_lowercase())
+}
+
 /// TCP yalnızca portun erişilebilirliğini doğrular. Uygulama sağlığı için kütüphane
 /// tüketicisi `Migration::with_health_check` ile kendi denetimini sağlayabilir.
 #[derive(Clone, Debug)]
@@ -46,6 +79,8 @@ pub struct Config {
 	pub verbose: bool,
 	pub language: crate::i18n::Language,
 	pub method: Method,
+	pub source_backend: SourceBackend,
+	pub san_luns: Vec<String>,
 	pub esxi: String,
 	pub esxi_vmid: u32,
 	pub vmid: u32,
@@ -83,6 +118,8 @@ impl Default for Config {
 			language: crate::i18n::current_language(),
 			verbose: false,
 			method: Method::SnapshotIterative,
+			source_backend: SourceBackend::Sshfs,
+			san_luns: Vec::new(),
 			esxi: String::new(),
 			esxi_vmid: 0,
 			vmid: 0,
@@ -129,6 +166,29 @@ impl Config {
 	}
 	fn validate_inner(&self) -> Result<()> {
 		self.transfer.validate()?;
+		match self.source_backend {
+			SourceBackend::Sshfs => ensure(
+				self.san_luns.is_empty(),
+				tr!("--san-lun, --source-backend san gerektirir"),
+			)?,
+			SourceBackend::San => {
+				ensure(
+					self.method == Method::SnapshotIterative
+						&& self.delta_engine == DeltaEngine::Qemu,
+					tr!("SAN, snapshot-iterative ve --delta-engine qemu gerektirir"),
+				)?;
+				ensure(
+					(1..=128).contains(&self.san_luns.len()),
+					tr!("SAN için 1..128 WWID verin; her biri ayrı --san-lun ile"),
+				)?;
+				let mut seen = BTreeSet::new();
+				for value in &self.san_luns {
+					let wwid = san_wwid(value)
+						.ok_or_else(|| crate::Error(tr!("Geçersiz SAN WWID: {}", value)))?;
+					ensure(seen.insert(wwid), tr!("Yinelenen SAN WWID: {}", value))?;
+				}
+			}
+		}
 		ensure(
 			!self.esxi.is_empty()
 				&& self.esxi.len() <= 253

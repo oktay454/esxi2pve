@@ -65,7 +65,7 @@ A checksum mismatch retries only the affected chunk, once. The source is reread 
 
 Device read/write errors, source-chain errors, full disks, permission errors and `fsync` errors are not automatically retried. Descriptor-chain fingerprints are compared before and after transfer. Do not modify the frozen chain using other tools during migration.
 
-Errors stop new submissions. The function joins all local writer and verification workers before returning, leaving no unowned background target writes. Kernel-blocked I/O can delay that return. A timeout does not imply cancellation of underlying work. Partial targets and diagnostic records are retained.
+Errors stop new submissions. The function joins all local writer and verification workers before returning, leaving no unowned background target writes. Kernel-blocked I/O can delay that return. A timeout does not imply cancellation of underlying work. Job cleanup begins after a transfer-engine error, with diagnostic records retained.
 
 ## Machine-readable records
 
@@ -77,4 +77,29 @@ Verification files such as `final-ranges-0.verified.jsonl` contain:
 
 Sidecars use names such as `final-ranges-0.verified.metrics.jsonl` and `final-ranges-0.verified.retries.jsonl`. Metrics include planned/verified bytes, read requests, peak outstanding requests/buffer usage, depth, retries and stage durations. One-second records also contain local pressure, submission delay and received source bytes. Duration fields ending in `_us` are accumulated microseconds; overlapping reads mean these totals do not equal wall time. `elapsed_ms` is wall time.
 
-These records do not implement automatic resume. Existing source snapshot chains are rejected at job start. Snapshots created by the application are retained after success. No independent final full-disk hash scan runs automatically. Starting the target and confirming application health are separate checks.
+These records do not implement automatic resume. Existing source snapshot chains are rejected at job start. The job's snapshots are consolidated on ESXi during cleanup. No independent final full-disk hash scan runs automatically. Starting the target and confirming application health are separate checks.
+
+## SAN source
+
+```text
+SSH to ESXi for VMX, descriptors, snapshots and power operations
+
+Read-only dm-multipath LUNs on PVE
+    → GPT/MBR partition and VMware LVM extent order
+    → VMFS5/VMFS6 file and block mapping
+    → VMDK extents over local read-only NBD
+    → QEMU logical disk and delta map
+    → Raw target, fsync, readback and verification record
+```
+
+`plan` matches each VMFS UUID, LUN identity, partition and extent order reported by ESXi. It also reads the VMware LVM volume identity, device table and physical coverage, and the VMFS UUID within the volume. Before changing a source access flag, it compares target LVM physical devices, ZFS pool devices, Btrfs members and locally visible filesystem devices against source WWIDs. Target storage with opaque physical backing is rejected in SAN mode. Newly allocated raw disks are checked again for source-LUN overlap before writing.
+
+A node-local file lock protects each source WWID. The application records the map's `blockdev --getro` value before running `--setro`. For writable maps it checks open users with `dmsetup` and accepts unused `kpartx` partition mappings. `blockdev` acts on the open source device via its file descriptor. The reader rechecks map identity and read-only status during the job. After readers finish, the application uses `--setrw` or `--setro` as needed and verifies the original mode with `--getro`. It attempts restoration for every device independently.
+
+VMFS source reads use `O_DIRECT` to bypass the PVE page cache. The Rust reader resolves file descriptors and allocation maps. QEMU opens the VMDK chain using verified descriptors in the private job directory and the local NBD file server. VMDK extent sizes and descriptor contents are checked against the SSH view. The frozen chain and physical allocation fingerprint are checked before and after its data is applied. The NBD server waits for its workers to exit during shutdown. `--io-memory-mib` governs the logical delta pipeline. The local file NBD server has separate buffers bounded by 4 MiB per request and its connection limit.
+
+Supported SAN layouts are VMFS5/VMFS6 on GPT with 512- or 4096-byte logical sectors and on primary MBR partitions with 512-byte sectors. Supply all required NAA/EUI-based WWIDs for multi-LUN volumes and VM disks on multiple datastores. Supported VMDK formats include raw VMFS/FLAT extents and VMFSSPARSE and SESPARSE delta extents. VMFS-L, partial VMFS6 TBZ (to-be-zeroed) bitmaps and unrecognized layouts fail with an error.
+
+VMFS6 can address a file in small logical blocks while storing it in large file blocks (LFBs). The reader uses the logical block size to select each pointer, computes the offset within the physical block from its address type, and resolves the next pointer at the next logical block boundary. When the file metadata reports a TBZ granularity equal to the logical block size, mask `0x01` makes only that logical block read as zero.
+
+The file freeze and visibility of committed writes on the SAN depend on ESXi snapshot and graceful shutdown operations. Keep disk relocation, consolidation, expansion and LUN reconfiguration out of the migration window. Validate reads from a live datastore with a test VM on the same SAN and ESXi version before production use.

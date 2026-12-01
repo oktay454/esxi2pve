@@ -384,26 +384,49 @@ pub fn parent_link(child: &Path, expected: &Path) -> Result<()> {
 		tr!("Son uygulanan parent/CID ile snapshot zinciri uyuşmuyor"),
 	)
 }
-pub fn snapshot_id(text: &str, wanted: &str) -> Result<String> {
-	let mut current = "";
-	let mut found = Vec::new();
+pub(crate) fn snapshot_inventory(text: &str) -> Result<Vec<(&str, u32)>> {
+	let mut current = None;
+	let mut snapshots = Vec::new();
 	for line in text.lines() {
-		if let Some((_, v)) = line.split_once("Snapshot Name") {
-			current = v.trim().trim_start_matches(':').trim();
-		}
-		if let Some((_, v)) = line.split_once("Snapshot Id")
-			&& current == wanted
-		{
-			let v = v.trim().trim_start_matches(':').trim();
-			ensure(
-				v.bytes().all(|b| b.is_ascii_digit()) && !v.is_empty(),
-				tr!("Snapshot kimliği geçersiz"),
-			)?;
-			found.push(v.to_string());
+		let line = line.trim_start().trim_start_matches('-').trim_start();
+		let Some((key, value)) = line.split_once(':') else {
+			continue;
+		};
+		let value = value.trim();
+		match key.trim_end() {
+			"Snapshot Name" => {
+				ensure(
+					current.is_none() && !value.is_empty(),
+					tr!("Snapshot listesi geçersiz"),
+				)?;
+				current = Some(value);
+			}
+			"Snapshot Id" => {
+				let id = value.parse::<u32>().ok().filter(|n| *n > 0);
+				let name = current.take();
+				let (Some(name), Some(id)) = (name, id) else {
+					return Err(Error(tr!("Snapshot kimliği geçersiz")));
+				};
+				ensure(
+					!snapshots.iter().any(|(_, existing)| *existing == id),
+					tr!("Snapshot listesi geçersiz"),
+				)?;
+				snapshots.push((name, id));
+			}
+			_ => {}
 		}
 	}
-	ensure(found.len() == 1, tr!("Snapshot tekil doğrulanamadı"))?;
-	Ok(found.remove(0))
+	ensure(current.is_none(), tr!("Snapshot listesi geçersiz"))?;
+	Ok(snapshots)
+}
+
+pub fn snapshot_id(text: &str, wanted: &str) -> Result<String> {
+	let snapshots = snapshot_inventory(text)?;
+	let mut matches = snapshots.into_iter().filter(|(name, _)| *name == wanted);
+	match (matches.next(), matches.next()) {
+		(Some((_, id)), None) => Ok(id.to_string()),
+		_ => Err(Error(tr!("Snapshot tekil doğrulanamadı"))),
+	}
 }
 pub fn storage_status(text: &str, name: &str) -> Result<(String, u64)> {
 	let rows: Vec<Vec<_>> = text

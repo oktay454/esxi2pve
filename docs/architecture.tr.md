@@ -65,7 +65,7 @@ Varsayılan doğrulama, Linux `O_DIRECT` ile çekirdek sayfa önbelleğini atlay
 
 Okuma/yazma aygıt hatası, kaynak zinciri hatası, dolu disk, izin veya `fsync` hatası otomatik tekrar edilmez. Descriptor zincirinin parmak izi aktarım öncesi ve sonrası karşılaştırılır. Donmuş kaynak zincirini aktarım boyunca başka araçlarla değiştirmeyin.
 
-Hata halinde yeni gönderimler durur. Bütün yerel yazıcı ve doğrulama işçileri bitmeden işlev dönmez; sahipsiz arka plan hedef yazması bırakılmaz. Çekirdekte bloke olmuş G/Ç beklemeyi uzatabilir. Zaman aşımı alttaki işlemin iptal edildiği anlamına gelmez. Yarım hedef ve tanı kayıtları korunur.
+Hata halinde yeni gönderimler durur. Bütün yerel yazıcı ve doğrulama işçileri bitmeden işlev dönmez; sahipsiz arka plan hedef yazması bırakılmaz. Çekirdekte bloke olmuş G/Ç beklemeyi uzatabilir. Zaman aşımı alttaki işlemin iptal edildiği anlamına gelmez. Aktarım motoru hata dönünce iş sonu temizliği başlar ve tanı kayıtları korunur.
 
 ## İşlenebilir kayıtlar
 
@@ -77,4 +77,29 @@ Hata halinde yeni gönderimler durur. Bütün yerel yazıcı ve doğrulama işç
 
 Yan dosyalar `final-ranges-0.verified.metrics.jsonl` ve `final-ranges-0.verified.retries.jsonl` biçiminde adlandırılır. Ölçümler planlı/doğrulanmış baytları, okuma isteklerini, en yüksek bekleyen istek/tampon kullanımını, derinliği, tekrar sayısını ve aşama sürelerini kaydeder. Saniyelik kayıtlarda yerel baskı, gönderim gecikmesi ve kaynak bayt sayısı da bulunur. Sürelerin `*_us` alanları birikimli mikrosaniyedir; eşzamanlı okumalar örtüştüğünden toplamları gerçek geçen süreye eşit değildir. `elapsed_ms` duvar saati süresidir.
 
-Bu kayıtlar otomatik kaldığı yerden sürdürme (resume) sağlamaz. İş başlatılırken mevcut kaynak snapshot zinciri reddedilir. Uygulamanın oluşturduğu snapshotlar başarı sonunda da saklanır. Son aşamada bağımsız tam disk hash taraması otomatik yapılmaz. Hedefin açılması ve uygulama hizmetinin sağlıklı olması ayrı denetimlerdir.
+Bu kayıtlar otomatik kaldığı yerden sürdürme (resume) sağlamaz. İş başlatılırken mevcut kaynak snapshot zinciri reddedilir. Kapanışta işin snapshotları ESXi üzerinde birleştirilir. Son aşamada bağımsız tam disk hash taraması otomatik yapılmaz. Hedefin açılması ve uygulama hizmetinin sağlıklı olması ayrı denetimlerdir.
+
+## SAN kaynağı
+
+```text
+ESXi üzerinden SSH ile VMX, descriptor, snapshot ve güç yönetimi
+
+PVE'deki salt okunur dm-multipath LUN'ları
+    → GPT/MBR bölümü ve VMware LVM extent dizisi
+    → VMFS5/VMFS6 dosya ve blok eşlemesi
+    → Yerel salt okunur NBD üzerinden VMDK extent'leri
+    → QEMU mantıksal disk ve fark haritası
+    → Ham hedef, fsync, geri okuma ve doğrulama kaydı
+```
+
+`plan`, ESXi'nin bildirdiği her VMFS UUID'sini, LUN kimliğini, bölüm numarasını ve extent sırasını eşler. VMware LVM'in birim kimliği, aygıt tablosu, fiziksel kapsamı ve birim üstündeki VMFS UUID'si ayrıca okunur. Hedef LVM fiziksel aygıtları, ZFS havuz aygıtları, Btrfs üyeleri ve yerel dosya sistemi aygıtları kaynak erişim bayrağı değiştirilmeden önce kaynak WWID'leriyle karşılaştırılır. Fiziksel arka ucu görünmeyen hedef depolama türleri SAN kipinde reddedilir. Yeni ham diskler oluşturulduktan sonra da kaynak LUN çakışması denetlenir.
+
+Her kaynak WWID PVE düğümünde bir dosya kilidiyle tutulur. Ana eşlemenin `blockdev --getro` ile okunan değeri, `--setro` öncesinde kaydedilir. Yazılabilir eşlemelerde `dmsetup` açık kullanıcıları denetler, kullanılmayan `kpartx` bölüm eşlemeleri kabul edilir. `blockdev` komutları açılmış kaynak aygıtına bağlı dosya tanımlayıcısını kullanır. Eşleme kimliği ve salt okunur bayrağı okuma sırasında yeniden denetlenir. Okuyucular kapandıktan sonra uygulama gereken `--setrw` veya `--setro` işlemini yapar ve `--getro` ile doğrular. Bir aygıttaki geri yükleme hatası diğer aygıtları durdurmaz.
+
+VMFS kaynak okumaları PVE sayfa önbelleğini atlayan `O_DIRECT` ile yapılır. Rust okuyucu dosya tanımlayıcılarını ve ayırma haritalarını çözümler. QEMU, özel iş dizinindeki doğrulanmış descriptor'lardan ve yerel NBD dosya sunucusundan VMDK zincirini açar. VMDK boyutları ve descriptor içerikleri SSH üzerinden görülen değerlerle karşılaştırılır. Donmuş nesillerin zinciri ve fiziksel eşleme parmak izi uygulama öncesinde ve sonrasında denetlenir. NBD sunucusu kendi işçilerinin bitmesini bekleyerek kapanır. `--io-memory-mib` mantıksal fark boru hattının bütçesidir. Yerel dosya NBD sunucusunun ayrı, istek başına 4 MiB ve bağlantı sayısıyla sınırlı tamponları bulunur.
+
+Desteklenen SAN düzenleri, 512 veya 4096 bayt mantıksal sektörlü GPT ve 512 bayt sektörlü birincil MBR bölümleri üzerindeki VMFS5/VMFS6 birimleridir. Çok LUN'lu birimler ve birden fazla veri deposundaki VM diskleri için bütün gerekli NAA/EUI tabanlı WWID'ler verilmelidir. VMDK için ham VMFS/FLAT extent'leri ile VMFSSPARSE ve SESPARSE farkları desteklenir. VMFS-L, VMFS6 kısmi TBZ (to-be-zeroed) maskeleri ve çözümlenemeyen yerleşimler hata ile durur.
+
+VMFS6 bir dosyayı küçük mantıksal bloklarla adreslerken depolamada büyük dosya blokları (LFB) kullanabilir. Okuyucu işaretçiyi mantıksal blok boyutuyla seçer, fiziksel blok içindeki ofseti adres türüne göre hesaplar ve bir sonraki mantıksal blokta işaretçiyi yeniden çözer. Dosya üst verisine göre sıfırlama birimi (TBZ granularity) mantıksal blokla aynı boyuttaysa `0x01` maskesi o mantıksal bloğun tamamını sıfır olarak sunar.
+
+Dosyaların dondurulması ve yazmaların SAN'a görünür olması ESXi snapshot ve düzenli kapanış işlemlerine dayanır. Aktarım boyunca başka bir işlemle kaynak diskleri taşıma, snapshot birleştirme, disk genişletme veya LUN yapılandırması değişikliği yapmayın. Canlı veri deposundaki bu okumaları üretimden önce aynı SAN ve ESXi sürümünde bir sınama VM'siyle doğrulayın.

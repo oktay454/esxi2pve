@@ -1,5 +1,5 @@
 //! Komut yürütme sınırı: argüman dizileri, ayrı kalıcı stdout/stderr, zaman aşımı.
-use crate::{Error, Result, ensure, json};
+use crate::{Error, Result, ensure, json, progress::CopyProgress};
 use std::{
 	fs::{self, File, OpenOptions},
 	io::{Read, Seek, SeekFrom, Write},
@@ -71,6 +71,7 @@ pub struct CommandSpec {
 	pub args: Vec<String>,
 	pub timeout: Duration,
 	pub interactive: bool,
+	pub current_dir: Option<PathBuf>,
 }
 impl CommandSpec {
 	pub fn new(
@@ -83,7 +84,12 @@ impl CommandSpec {
 			args: args.into_iter().map(Into::into).collect(),
 			timeout,
 			interactive: false,
+			current_dir: None,
 		}
+	}
+	pub(crate) fn in_directory(mut self, path: Option<&Path>) -> Self {
+		self.current_dir = path.map(Path::to_path_buf);
+		self
 	}
 }
 #[derive(Debug)]
@@ -99,6 +105,19 @@ pub trait CommandExecutor {
 		stdout: &Path,
 		stderr: &Path,
 	) -> Result<CommandOutput>;
+
+	/// Üretim yürütücüsü komut sürerken gözlem çağırır. Eski yürütücüler komut sonunda çağırabilir.
+	fn execute_observed(
+		&mut self,
+		spec: &CommandSpec,
+		stdout: &Path,
+		stderr: &Path,
+		observe: &mut dyn FnMut(),
+	) -> Result<CommandOutput> {
+		let result = self.execute(spec, stdout, stderr);
+		observe();
+		result
+	}
 }
 #[derive(Default)]
 pub struct ProcessExecutor;
@@ -108,6 +127,16 @@ impl CommandExecutor for ProcessExecutor {
 		spec: &CommandSpec,
 		stdout: &Path,
 		stderr: &Path,
+	) -> Result<CommandOutput> {
+		self.execute_observed(spec, stdout, stderr, &mut || {})
+	}
+
+	fn execute_observed(
+		&mut self,
+		spec: &CommandSpec,
+		stdout: &Path,
+		stderr: &Path,
+		observe: &mut dyn FnMut(),
 	) -> Result<CommandOutput> {
 		let out = OpenOptions::new()
 			.create_new(true)
@@ -120,6 +149,9 @@ impl CommandExecutor for ProcessExecutor {
 			.mode(0o600)
 			.open(stderr)?;
 		let mut command = Command::new(&spec.program);
+		if let Some(dir) = &spec.current_dir {
+			command.current_dir(dir);
+		}
 		command
 			.args(&spec.args)
 			.stdout(Stdio::from(out))
@@ -138,6 +170,7 @@ impl CommandExecutor for ProcessExecutor {
 			.map_err(|e| Error(tr!("{} çalıştırılamadı: {e}", spec.program, e = e)))?;
 		let started = Instant::now();
 		loop {
+			observe();
 			if let Some(status) = child.try_wait()? {
 				return Ok(CommandOutput {
 					code: status.code().unwrap_or_else(|| {
@@ -225,6 +258,16 @@ impl<E: CommandExecutor> Journal<E> {
 		self.run_spec(CommandSpec::new(program, args, self.timeout))
 	}
 	pub fn run_spec(&mut self, spec: CommandSpec) -> Result<String> {
+		self.run_spec_with_progress(spec, None)
+	}
+	pub fn run_copy(&mut self, spec: CommandSpec, mut progress: CopyProgress) -> Result<String> {
+		self.run_spec_with_progress(spec, Some(&mut progress))
+	}
+	fn run_spec_with_progress(
+		&mut self,
+		spec: CommandSpec,
+		progress: Option<&mut CopyProgress>,
+	) -> Result<String> {
 		self.count += 1;
 		let base = self.dir.join("commands").join(format!("{:06}", self.count));
 		let argv = json::Value::Array(
@@ -234,13 +277,35 @@ impl<E: CommandExecutor> Journal<E> {
 		)
 		.encode();
 		write_private(&base.with_extension("argv.json"), &argv)?;
+		if let Some(dir) = &spec.current_dir {
+			write_private(
+				&base.with_extension("cwd"),
+				dir.as_os_str().as_encoded_bytes(),
+			)?;
+		}
 		self.log("CMD", &format!("{} {argv}", base.display()))?;
 		let out = base.with_extension("stdout");
 		let err = base.with_extension("stderr");
 		self.console
 			.command_start(epoch(), &self.phase, self.count, &spec);
 		let started = Instant::now();
-		let result = self.executor.execute(&spec, &out, &err);
+		let result = if let Some(progress) = progress {
+			let phase = &self.phase;
+			let console = &mut self.console;
+			progress.start(console, phase);
+			let result = self.executor.execute_observed(&spec, &out, &err, &mut || {
+				progress.poll(console, phase, &out, &err);
+			});
+			if result
+				.as_ref()
+				.is_ok_and(|status| status.code == 0 && !status.timed_out)
+			{
+				progress.complete(console, phase, &out, &err);
+			}
+			result
+		} else {
+			self.executor.execute(&spec, &out, &err)
+		};
 		match result {
 			Ok(status) => {
 				atomic_write(

@@ -40,10 +40,11 @@ Yeni aktarım mantığı kütüphaneye aittir. CLI içinde ikinci bir motor veya
 ## Korunacak davranışlar
 
 - Dört yöntem `offline`, `live-clone`, `snapshot-iterative`, `live-mirror` olarak korunur. Paylaşılan bir işlevi değiştirirken diğer yöntemlerin başarı ve hata yollarını da incele.
-- `plan` gerçek bağlantı/keşif ve SSHFS kontrolü yapar; çevrimdışı bir deneme komutu değildir. Test için gerçek sunucuya karşı `plan` veya `migrate` çalıştırma. Mevcut sahte yürütücüyü (mock executor) ve yerel disk örneklerini kullan.
+- `plan` gerçek bağlantı/keşif ve seçilen SSHFS veya SAN erişiminin denetimini yapar. Test için gerçek sunucuya karşı `plan` veya `migrate` çalıştırma. Mevcut sahte yürütücüyü (mock executor) ve yerel disk örneklerini kullan.
+- SAN, `snapshot-iterative` ve QEMU için seçilebilir kaynak erişimidir. ESXi WWID/bölüm/UUID ve VMware LVM extent doğrulamasını koru. Kaynak ile hedef ayrıldıktan sonra dm-multipath erişim bayrağını geçici olarak salt okunur yap. `plan` ve `migrate` çıkışlarında kayıtlı ilk değeri geri yükle.
 - Kaynakta düzenli kapanış, güç durumu doğrulaması, kaynak/hedef kilitleri ve hedefin başlatılma sırası korunur. Belirsiz güç durumunu kapalı kabul etme; otomatik zorla kapatma/reset ekleme.
-- Kaynak snapshotları ve hata halinde yarım hedefler korunur. Mevcut snapshot zincirine destek, otomatik snapshot silme, otomatik geri dönüş veya kaldığı yerden sürdürme (resume) mevcut özellikmiş gibi davranma; bunlar kapsamı belirlenmiş ayrı değişikliklerdir.
-- Live Mirror tamamlanmadan SSHFS/NBD ve staging overlay etkin hedefin bağımlılığı olabilir. Temizleme veya hata yolu değişikliğinde bu bağımlılığı kesme. Diskin yerel olması, VM'nin açılması ve hizmetin sağlıklı olması ayrı sonuçlardır.
+- İş sonunda yalnız işin oluşturduğu snapshotları kimlikleriyle birleştirip sil. Başarısız aktarımda yalnız o işin kimliği doğrulanan PVE hedefini ve tahsis edilen doğrulanmış birimleri sil. Hedefin `migrate` kilidini `qm unlock` ile kaldır. Doğrulanmış aktarımın hedefini temizlik hatasında koru. Mevcut snapshot zinciri, otomatik geri dönüş ve kaldığı yerden sürdürme (resume) ayrı özelliklerdir.
+- Her temizlik sonucunu kaydet. Bir adımın hatası bağımsız adımları ve alınan kaynak kilidini bırakma girişimini durdurmasın. Live Mirror hedefi bağımsızlığı doğrulanmadan silinemediyse etkin SSHFS/NBD ve staging bağımlılıklarını koru.
 - Veri doğrulamasını performans için kaldırma veya sessizce zayıflatma. Kaynak zinciri, aralık kapsamı, `fsync`, geri okuma, ilk kaynak hash'i ve kalıcı tamamlanma kaydı arasındaki sıralamayı koru.
 - Yerel komutlar argüman dizisiyle çalışır; uzak kabuk sözcükleri ve SSH/FUSE seçenekleri ilgili mevcut kaçış işlevlerinden geçer. Sunucu anahtarı doğrulamasını veya parola gizliliğini zayıflatma.
 - Kaynaklar ve hata bilgisi kurtarma için kaydedilir. Başarısız işlemi başarılı gösterme; gerçek ortamda sınanmamış davranışı doğrulanmış sayma.

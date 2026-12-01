@@ -1,6 +1,8 @@
 //! İnce CLI: aktarım işlemleri libesxi2pve kütüphanesindedir.
 use libesxi2pve::tr;
-use libesxi2pve::{Config, DeltaEngine, Error, HealthCheck, Method, Migration, Result, json};
+use libesxi2pve::{
+	Config, DeltaEngine, Error, HealthCheck, Method, Migration, Result, SourceBackend, json,
+};
 use std::{
 	collections::BTreeSet,
 	env,
@@ -40,7 +42,7 @@ fn parse(args: &[String]) -> Result<Config> {
 	let mut seen = BTreeSet::new();
 	while i < args.len() {
 		let opt = &args[i];
-		if !seen.insert(opt.clone()) {
+		if opt != "--san-lun" && !seen.insert(opt.clone()) {
 			return Err(Error(tr!("Yinelenen seçenek: {opt}", opt = opt)));
 		}
 		match opt.as_str() {
@@ -52,6 +54,8 @@ fn parse(args: &[String]) -> Result<Config> {
 				method = true;
 			}
 			"--esxi" => cfg.esxi = value(args, &mut i)?,
+			"--source-backend" => cfg.source_backend = SourceBackend::parse(&value(args, &mut i)?)?,
+			"--san-lun" => cfg.san_luns.push(value(args, &mut i)?),
 			"--esxi-vmid" => cfg.esxi_vmid = numeric(value(args, &mut i)?, opt)?,
 			"--vmid" => cfg.vmid = numeric(value(args, &mut i)?, opt)?,
 			"--storage" => cfg.storage = value(args, &mut i)?,
@@ -208,6 +212,24 @@ mod tests {
 		assert!(!c.execute);
 		assert_eq!(c.iterations, 0);
 		assert_eq!(c.method, Method::SnapshotIterative);
+		assert_eq!(c.source_backend, SourceBackend::Sshfs);
+	}
+	#[test]
+	fn san_wwids_repeat_in_snapshot_mode() {
+		let wwid = "3600000000000000000000000000000a1";
+		let other = "3600000000000000000000000000000a2";
+		let cli = |tail: &str| args(&format!("--source-backend san --san-lun {wwid} {tail}"));
+		let parsed = parse(&cli(&format!("--san-lun {other}"))).unwrap();
+		assert_eq!(parsed.source_backend, SourceBackend::San);
+		assert_eq!(parsed.san_luns, [wwid, other]);
+		assert!(parse(&args(&format!("--san-lun {wwid}"))).is_err());
+		assert!(parse(&args("--source-backend san")).is_err());
+		assert!(parse(&cli(&format!("--san-lun {}", wwid.to_ascii_uppercase()))).is_err());
+		assert!(parse(&cli("--san-lun İSTANBUL")).is_err());
+		assert!(parse(&cli("--delta-engine clone")).is_err());
+		let mut invalid = cli("");
+		invalid[2] = "offline".into();
+		assert!(parse(&invalid).is_err());
 	}
 	#[test]
 	fn unknown_duplicate_missing() {

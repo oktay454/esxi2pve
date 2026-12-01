@@ -26,7 +26,7 @@ Help, errors, confirmations, descriptive logs and recovery notes are translated.
 
 ```toml
 [dependencies]
-libesxi2pve = "0.1.4"
+libesxi2pve = "0.2.0"
 ```
 
 ```rust,no_run
@@ -66,6 +66,8 @@ let report = migration.run()?;
 
 Implement `my_service_is_ready` for your application. The CLI's built-in check uses Rust `TcpStream::connect_timeout`; an open TCP port does not prove database or application health.
 
+`Migration::run` releases its source lock and consolidates its snapshots at the end of the job. On transfer failure it deletes the target VM with the matching job ID. Cleanup errors are recorded in `RECOVERY.txt` and the event log. A verified target with `transfer_verified=true` is kept if only cleanup fails.
+
 ## Modules
 
 | Module | Responsibility |
@@ -74,6 +76,7 @@ Implement `my_service_is_ready` for your application. The CLI's built-in check u
 | `config` | Migration methods and option validation |
 | `migration` | Four workflows, source/VMID locks and recovery state |
 | `transport` | Native SSHFS options and FUSE escaping |
+| `san` | Read-only dm-multipath, VMware LVM, VMFS5/VMFS6 and local NBD file access |
 | `process` | Argument-array command execution, persistent stdout/stderr and timeouts |
 | `vmware` | VMX/VMDK parsing, CID chains and ESXi/PVE metadata |
 | `transfer` | Async NBD pipeline, balanced I/O, fsync, direct readback and controlled retries |
@@ -99,6 +102,8 @@ For operational steps, migration methods, static CLI builds and limitations, rea
 Turkey tests cover dotted/dotless I, combining Unicode sequences, JSON/VMX/file paths and ASCII protocol identifiers. CLI checks launch child processes under `C`, `en_US.UTF-8` and `tr_TR.UTF-8` without changing the test process environment. The two real SSHFS parser checks may require access to a FUSE device even though they do not connect to a real server.
 
 ## Delta transfer settings
+
+`Config.source_backend` defaults to `SourceBackend::Sshfs`. Set `SourceBackend::San` and fill `Config.san_luns` with the required dm-multipath WWIDs when using `Method::SnapshotIterative` with `DeltaEngine::Qemu`. SAN jobs temporarily protect matched PVE source devices as read-only and restore their original access flags on normal exit. [SAN source access and scope](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.md#san-source).
 
 `Config.transfer` holds `TransferOptions`. `max_depth` accepts 1..64 (default 16), `memory_bytes` accepts 16..1024 MiB (default 128 MiB), `verification` defaults to `Verification::Direct` and `read_timeout` defaults to 120 seconds. `transfer::copy` applies disjoint ranges from a frozen source and returns `TransferReport`; `disk::logical_copy` is a compatibility entry point using defaults. The caller must ensure a frozen source generation and exclusive target-writer ownership.
 

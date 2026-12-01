@@ -53,7 +53,7 @@ Deploy the resulting `esxi2pve` binary to the target PVE node. No Rust runtime o
 
 Run as root on the target PVE node, with an unused VMID, active storage and a Linux bridge.
 
-Local tools: `ssh`, `sshfs`, `qemu-img`, `qemu-nbd`, `qm`, `pvesm`, `fusermount3`, `findmnt`, `kill`. PVE supplies its QEMU tools through `pve-qemu-kvm`; do not replace them with different QEMU packages on PVE. SSHFS uses `sshfs`, and the SSH client uses `openssh-client`. Missing tools are reported, never installed automatically.
+Common local tools are `ssh`, `qemu-img`, `qemu-nbd`, `qm`, `pvesm` and `kill`. `migrate` also uses PVE's `pvenode` to check tasks associated with the target. SSHFS access also uses `sshfs`, `fusermount3` and `findmnt`. SAN access uses `pvs` from `lvm2`, `findmnt`, `zpool` or `btrfs` according to the target type. Only the needed target settings are read from `/etc/pve/storage.cfg`; that configuration is not copied into logs. Use PVE's QEMU tools from `pve-qemu-kvm` and the SSH client from `openssh-client`. Missing tools are reported at startup.
 
 ESXi needs SSH, `vim-cmd`, `vmkfstools`, `esxcli`, `readlink`, `stat`, `dd` and `sha256sum`. Live Clone computes block hashes using `dd | sha256sum` in ESXi's built-in shell. The operation fails if that shell does not support `pipefail`.
 
@@ -69,7 +69,7 @@ esxi2pve plan --method snapshot-iterative \
 	--storage local-lvm --bridge vmbr0 --iterations 0
 ```
 
-The plan performs actual ESXi/PVE discovery and creates logs and an SSH connection. It also establishes and validates a read-only SSHFS/SFTP mount, then unmounts it on successful completion. It does not shut down the source or create snapshots, clones or a target VM. `--mode` is an alias for `--method`; `snapshot-delta` is an alias for `snapshot-iterative`.
+The plan performs actual ESXi/PVE discovery, keeps logs and validates the selected read-only source access. With the default access, it unmounts SSHFS/SFTP at the end of the plan. It only queries the source and target VMs. `--mode` is an alias for `--method`, and `snapshot-delta` is an alias for `snapshot-iterative`.
 
 ## Base copy followed by the final delta only
 
@@ -82,7 +82,7 @@ esxi2pve migrate --method snapshot-iterative \
 
 Sequence:
 
-1. Acquire the local target VMID lock, inspect the source and validate read-only SSHFS/SFTP access. Failure at this point creates neither a source lock nor a target VM. After operator confirmation, acquire the source lock and recheck source hardware.
+1. Acquire the local target VMID lock, inspect the source and validate the selected read-only source access. After operator confirmation, acquire the source lock and recheck source hardware.
 2. Create the target VM powered off with a `migrate` lock and allocate new raw disks.
 3. Request a snapshot with `vim-cmd vmsvc/snapshot.create VMID NAME DESCRIPTION 0 1`: no memory snapshot, guest filesystem quiescing requested. Verify its ID and that every disk switched to a new descriptor.
 4. Clone the frozen base using `vmkfstools -i ... -d thin`. Transfer it with `qemu-img convert -n`, perform a full `qemu-img compare`, and record local SHA-256 hashes. Remove only the verified temporary clone. The source VM remains running during this stage.
@@ -90,10 +90,33 @@ Sequence:
 6. Validate the final snapshot descriptor's parent/CID chain. Use `qemu-img map` to select logical ranges containing data or explicit zeros in the top layer.
 7. Export the decoded chain through `qemu-nbd --read-only`. The Rust NBD client asynchronously reads those logical ranges and writes to the same guest offsets on the target. Batches of at most 64MiB are fsynced and read back for SHA-256 verification. The separate verification journal is also synced.
 8. Attach the disks and verify again that the source is powered off. With `--start`, boot the target and check service readiness.
+9. Close source disk readers, consolidate and remove this job's ESXi snapshots, and release the source lock.
 
 The final delta stage does not scan the whole disk. Consistency relies on the initial full comparison, ordered parent/CID links, and verified readback of applied deltas. This is not an independent full-disk comparison at final cutover. Correct application shutdown is also necessary.
 
 `--iterations 0` disables online delta rounds. The default six rounds take additional snapshots while the source runs, applying each newly frozen previous layer in order. Cutover begins once an iteration is below the default 64MiB convergence threshold. Without convergence, the final delta can be large.
+
+The terminal shows completed and total data and average throughput for each disk and copy stage. Full-copy amounts are estimates derived from the QEMU disk map and reported percentage. Mirroring uses PVE's reported amounts and delta transfer counts durably verified bytes. These figures do not measure network traffic. Full comparison and SHA-256 scans run as separate steps after the copy.
+
+## SAN source access over Fibre Channel
+
+`--source-backend san` is available with `snapshot-iterative` and `--delta-engine qemu`. ESXi management runs over SSH. VMDK data for the frozen base clone and successive delta layers is read from FC devices on the PVE node. The Rust reader reads VMFS5/VMFS6 directly and serves it to QEMU over a local Unix NBD socket.
+
+The ESXi datastore LUNs must be visible on PVE as existing `dm-multipath` maps. Use the NAA/EUI-based WWIDs shown by `multipath -ll` and pass one `--san-lun` for each LUN required by all the VM's disks. The VMFS UUID, partition number and extent order are discovered from on-disk metadata and checked against ESXi. Target storage is checked against source LUNs before changing their access flags and again after each target disk is created. Local LVM/LVM-thin, ZFS, Btrfs and local filesystems with visible backing block devices can be inspected. Network storage and target types with opaque physical backing are rejected because separation cannot be verified. Thick LVM storage on a separate LUN is also a target option.
+
+Both `plan` and `migrate` record each matched source device's original `ro` flag with `blockdev --getro`. For a writable map, the application checks for local PVE users with `dmsetup` before switching it with `blockdev --setro`. One job at a time may use a given WWID on the node. On normal success or error exits, the application restores and verifies each device's original flag. The flag applies to the main dm-multipath device on PVE. VMFS file access is read-only through partition offsets.
+
+```console
+esxi2pve plan --method snapshot-iterative --source-backend san \
+	--san-lun 3600000000000000000000000000000a1 \
+	--san-lun 3600000000000000000000000000000a2 \
+	--esxi 192.0.2.10 --esxi-vmid 12 --vmid 212 \
+	--storage local-lvm --bridge vmbr0
+```
+
+Review the plan output and `san-extent` entries in `resources.jsonl`, then use `migrate` with the same options for a transfer. A mismatch, read error or verification failure stops the job. Qualify SAN access with a test VM on your FC, ESXi and PVE setup before production use. [SAN read path and supported layouts](docs/architecture.md#san-source).
+
+The `san-ro-initial` and `san-ro-restored` entries in `resources.jsonl` record the WWID, map path and `ro` flag. After a forced process termination, check current device modes for any map without a verified restoration entry.
 
 ## Delta transfer engine
 
@@ -131,7 +154,7 @@ Guest writes go to the local qcow2 layer. Service readiness is checked before st
 
 Verify the persistent PVE disk path, active QMP device ID, raw format, absence of backing storage, and completion of block jobs. Check the service a second time, then write `mirror-local.verified`. The unused staging overlay is retained because of `--delete 0`; inspect it before removing it.
 
-**After an incomplete Live Mirror, remote NBD/SSHFS processes and the local overlay may remain part of the running VM's disk. Do not start the source simultaneously or restart these processes or the PVE node. Inspect `RECOVERY.txt` and QMP/PVE disk configuration first.**
+**If cleanup cannot delete a failed Live Mirror target, NBD/SSHFS processes and the local overlay can still back its disks. Inspect `RECOVERY.txt` and the QMP/PVE disk configuration.**
 
 ## Services and hardware
 
@@ -167,9 +190,11 @@ esxi2pve status /var/lib/esxi2pve/JOB
 
 This reads saved `state.json`; it does not query a live VM or confirm that the job is still running. For long QEMU operations, inspect the corresponding `.stderr`; local hash scans update `.sha256.pending` and the event log. Delta verification records are synced batch by batch. There is no automatic log rotation or retention policy; archive logs only after the job finishes.
 
-On failure, source VMs/snapshots, partial clones, target disks and required SSHFS/NBD dependencies are preserved. No automatic deletion, source restart or resume is implemented. After SIGTERM/SIGKILL or a power failure, inspect saved state and command intents. An ESXi operation can continue after the local command times out. If running under systemd, account for dependent NBD/SSH processes before configuring failure cleanup of a unit's process group.
+After a successful or failed transfer, the application consolidates and removes its own snapshots by ID with `vim-cmd vmsvc/snapshot.remove`, newest first, and releases the `.esxi2pve.lock` acquired by the job. It checks for completion of ESXi tasks and verifies snapshot removal. The source VM stays in place. `resources.jsonl` records any partial source clones.
 
-The source `.esxi2pve.lock` is cooperative: it cannot prevent external vSphere/PVE operators or other software from changing the source. Do not perform concurrent snapshot/disk/hardware operations during migration. Source VMs and snapshots remain after success; clean them manually from the inventory once verification and the rollback period are complete.
+On transfer failure, the application checks the job ID in the PVE target description, releases its `migrate` lock with `qm unlock`, stops a running target, and deletes it with `qm destroy`. Writes made after target startup are also discarded. Only confirmed allocations from this job are cleaned up among unreferenced volumes. A cleanup error does not interrupt other independent steps. A verified target is retained if only cleanup fails. `transfer_verified`, `target_destroyed`, `snapshots_cleaned` and `cleanup_errors` in `state.json` report the outcome.
+
+The source lock is cooperative. Keep concurrent snapshot, disk and hardware changes out of the migration window. After SIGTERM/SIGKILL or a power failure, inspect the cleanup status in `RECOVERY.txt` and the command records. The application does not restart the source or resume an earlier job.
 
 ## Compatibility
 
@@ -179,7 +204,7 @@ Disk layout, guest drivers, firmware and storage affect migration compatibility.
 
 `read: Connection reset by peer` can indicate an SSH/SFTP failure. Confirm that ESXi provides SFTP, that the SSH host key is verified, and that the configured account can read the VM directory. Inspect the failed command's `.stderr` and `RECOVERY.txt`.
 
-A target VM or source `.esxi2pve.lock` left by an interrupted job is preserved. Confirm that the job has ended and inspect `qm status VMID`, `qm config VMID`, `state.json` and `resources.jsonl` before cleanup. Remove an unused empty source lock with `rmdir` only after checking that no migration still owns it. Review partial target disks and VM state before deciding whether to remove the target.
+If cleanup is incomplete, use `RECOVERY.txt`, `state.json` and the command results to see which steps finished. An existing source lock may belong to an earlier or concurrent job. Verify that its owning job and dependent ESXi/PVE operations have finished before removing the unused empty lock directory with `rmdir`.
 
 ## Packages and crates.io
 

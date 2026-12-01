@@ -53,7 +53,7 @@ Oluşan `esxi2pve` ikilisini hedef PVE düğümüne taşıyın. Rust çalışma 
 
 Hedef PVE üzerinde root, kullanılmayan VMID, etkin depolama ve Linux ağ köprüsü gerekir.
 
-Yerel araçlar: `ssh`, `sshfs`, `qemu-img`, `qemu-nbd`, `qm`, `pvesm`, `fusermount3`, `findmnt`, `kill`. PVE'nin QEMU araçları `pve-qemu-kvm` paketindendir; PVE üzerinde farklı QEMU paketleriyle değiştirmeyin. SSHFS için `sshfs`, istemci için `openssh-client` gerekir. Eksikler hata ile listelenir; kendiliğinden kurulmaz.
+Ortak yerel araçlar `ssh`, `qemu-img`, `qemu-nbd`, `qm`, `pvesm` ve `kill` komutlarıdır. `migrate`, hedefle ilgili görevleri denetlemek için PVE'nin `pvenode` aracını da kullanır. SSHFS erişimi ayrıca `sshfs`, `fusermount3` ve `findmnt` kullanır. SAN erişiminde hedef türüne göre `lvm2` içindeki `pvs`, `findmnt`, `zpool` veya `btrfs` kullanılır. Hedefin yalnız ilgili ayarları `/etc/pve/storage.cfg` dosyasından okunur; yapılandırma günlük dosyasına kopyalanmaz. PVE'nin QEMU araçlarını `pve-qemu-kvm` paketinden, SSH istemcisini `openssh-client` paketinden kullanın. Eksik araçlar başlangıçta bildirilir.
 
 ESXi üzerinde SSH, `vim-cmd`, `vmkfstools`, `esxcli`, `readlink`, `stat`, `dd`, `sha256sum` gerekir. Live Clone'un blok hash işlemi ESXi'nin yerleşik kabuğundaki `dd | sha256sum` boru hattını kullanır. `pipefail` desteklenmiyorsa işlem durur.
 
@@ -69,7 +69,7 @@ esxi2pve plan --method snapshot-iterative \
 	--storage local-lvm --bridge vmbr0 --iterations 0
 ```
 
-Plan, gerçek ESXi/PVE keşfi yapar; günlük ve SSH bağlantısı oluşturur. Salt okunur SSHFS/SFTP bağlantısını da kurup doğrular ve plan sonunda kaldırır. Kaynak VM'yi kapatmaz; snapshot, klon veya hedef VM oluşturmaz. `--method` yerine `--mode`, `snapshot-iterative` yerine `snapshot-delta` takma adı kabul edilir.
+Plan, günlük tutarak gerçek ESXi/PVE keşfi ve seçilen salt okunur kaynak erişiminin denetimini yapar. Varsayılan erişimde SSHFS/SFTP bağlantısı planın sonunda kaldırılır. Kaynak ve hedef VM'lerde yalnızca sorgu yapılır. `--method` yerine `--mode`, `snapshot-iterative` yerine `snapshot-delta` takma adı kabul edilir.
 
 ## Ana kopya ve yalnızca son fark
 
@@ -82,7 +82,7 @@ esxi2pve migrate --method snapshot-iterative \
 
 Akış:
 
-1. Hedef VMID yerel kilidi alınır, kaynak incelenir ve salt okunur SSHFS/SFTP bağlantısı doğrulanır. Bu denetim başarısızsa kaynak kilidi veya hedef VM oluşturulmaz. Uygulama onayından sonra kaynak kilidi alınır ve kaynak donanımı yeniden okunur.
+1. Hedef VMID yerel kilidi alınır, kaynak incelenir ve seçilen salt okunur kaynak erişimi doğrulanır. Uygulama onayından sonra kaynak kilidi alınır ve kaynak donanımı yeniden okunur.
 2. Hedef VM kapalı ve `migrate` kilitli oluşturulur; yeni ham (raw) diskler ayrılır.
 3. `vim-cmd vmsvc/snapshot.create VMID AD AÇIKLAMA 0 1` ile belleksiz, konuk dosya sistemi dondurma (quiesce) istenen snapshot alınır. Her diskin yeni descriptor'a geçtiği ve snapshot kimliği doğrulanır.
 4. Donmuş ana disk `vmkfstools -i ... -d thin` ile klonlanır. `qemu-img convert -n` ile hedefe aktarılır; `qemu-img compare` ve yerel SHA-256 kayıtları alınır. Doğrulanmış geçici klon kaldırılır. Kaynak VM bu sırada çalışır.
@@ -90,10 +90,33 @@ Akış:
 6. Son snapshot descriptor'ının parent/CID zinciri doğrulanır. `qemu-img map` ile yalnızca üst katmanın veri veya sıfır içeren mantıksal bölgeleri seçilir.
 7. `qemu-nbd --read-only` çözümlediği zinciri sunar. Rust NBD istemcisi bu mantıksal bölgeleri eşzamansız okuyup hedefte aynı mantıksal konumlara yazar. En fazla 64MiB gruplarda `fsync` ve SHA-256 ile geri okuma denetimi yapılır. Ayrı doğrulama günlüğü diske eşitlenir.
 8. Diskler bağlanır; kaynak kapalı olduğu yeniden doğrulanır. `--start` varsa hedef açılır ve hizmet denetlenir.
+9. Kaynak disk okumaları kapatılır. Bu işin anlık görüntüleri (snapshot) ESXi üzerinde birleştirilerek silinir ve kaynak kilidi bırakılır.
 
 Son fark aşamasında bütün disk taranmaz. Veri tutarlılığı, ilk tam karşılaştırma + sıralı parent/CID zinciri + uygulanmış farkların geri okunmasına dayanır; son aşamada bağımsız tam disk karşılaştırması yapılmış sayılmaz. Uygulamanın düzenli kapanışının doğruluğu da gereklidir.
 
 `--iterations 0` ön fark turunu kapatır. Varsayılan 6 tur, kaynak çalışırken ek snapshotlar alıp donmuş önceki katmanı sırasıyla uygular; tur farkı varsayılan 64MiB eşiğinin altına inince son geçişe gider. Yakınsama sağlanmazsa son fark büyük olabilir.
+
+Terminal her disk ve aktarım aşaması için tamamlanan miktarı, toplamı ve ortalama hızı gösterir. Tam kopya miktarı QEMU'nun disk haritası ve bildirdiği yüzde üzerinden tahmin edilir. Aynalama PVE'nin bildirdiği miktarları, fark aktarımı ise kalıcı olarak doğrulanan baytları gösterir. Bu değerler ağ trafiği ölçümü değildir. Tam karşılaştırma ve SHA-256 taraması aktarımın ardından ayrı aşamalarda ilerler.
+
+## Fibre Channel üzerinden SAN kaynağı
+
+`snapshot-iterative` ve `--delta-engine qemu` ile `--source-backend san` seçilebilir. ESXi yönetimi SSH üzerinden yürür. Donmuş ana klon ve sıralı fark katmanlarının VMDK verisi PVE düğümündeki FC aygıtlarından okunur. Rust okuyucu VMFS5/VMFS6'yı doğrudan okur ve QEMU'ya yerel Unix NBD bağlantısı üzerinden sunar.
+
+ESXi veri depolarının LUN'ları PVE'de mevcut `dm-multipath` eşlemeleri olarak görünmelidir. `multipath -ll` çıktısındaki NAA/EUI tabanlı WWID'leri kullanın ve VM'nin bütün disklerinin ihtiyaç duyduğu her LUN için bir `--san-lun` verin. VMFS'nin kimliği (UUID), bölüm numarası ve extent sırası disk üst verisinden keşfedilir ve ESXi ile karşılaştırılır. Hedef depolamanın kaynak LUN'lardan ayrı olduğu, erişim bayrağını değiştirmeden önce ve hedef disk oluşturulduktan sonra denetlenir. Yerel LVM/LVM-thin, ZFS, Btrfs ve blok aygıtı görülebilen yerel dosya sistemi hedefleri incelenebilir. Fiziksel aygıt eşlemesi görülemeyen ağ depoları veya bilinmeyen hedef türleri güvenli ayırım doğrulanamadığı için reddedilir. Örnekteki `local-lvm` yerine ayrı bir LUN üzerindeki kalın tahsisli LVM depolaması da hedef olarak seçilebilir.
+
+`plan` ve `migrate` eşleşen kaynak aygıtların ilk `ro` değerini `blockdev --getro` ile kaydeder. Yazılabilir bir eşlemeyi geçici olarak salt okunur (read-only) yapmak için önce `dmsetup` ile PVE'de kullanılmadığını doğrular, ardından `blockdev --setro` çalıştırır. Aynı düğümde aynı WWID'yi bir iş kullanabilir. Normal başarı ve hata çıkışlarında uygulama her aygıtı ilk durumuna döndürür ve sonucu doğrular. Erişim bayrağı PVE'deki ana dm-multipath aygıtına aittir. Uygulama VMFS verisini bu aygıttan bölüm ofsetleriyle okur.
+
+```console
+esxi2pve plan --method snapshot-iterative --source-backend san \
+	--san-lun 3600000000000000000000000000000a1 \
+	--san-lun 3600000000000000000000000000000a2 \
+	--esxi 192.0.2.10 --esxi-vmid 12 --vmid 212 \
+	--storage local-lvm --bridge vmbr0
+```
+
+Eşleşmeleri planın terminal çıktısında ve `resources.jsonl` içindeki `san-extent` kayıtlarında inceleyin. Aktarım için aynı seçeneklerle `migrate` kullanın. Bir eşleşme, okuma veya doğrulama hatası işi durdurur. SAN yolunu üretimden önce kendi FC, ESXi ve PVE yapılandırmanızda bir sınama VM'siyle doğrulayın. [SAN okuma ayrıntıları ve destek sınırları](docs/architecture.tr.md#san-kaynağı).
+
+`resources.jsonl` içindeki `san-ro-initial` ve `san-ro-restored` kayıtları WWID, eşleme yolu ve `ro` değerini içerir. Süreç zorla sonlandırılırsa doğrulanmış geri yükleme kaydı olmayan aygıtların güncel durumunu kontrol edin.
 
 ## Fark aktarım motoru
 
@@ -131,7 +154,7 @@ Konuk yazmaları yerel qcow2 katmana gider. Önce hizmet denetimi geçer; sonra 
 
 PVE kalıcı disk yolu ve QMP etkin disk kimliği, raw biçimi, backing bulunmaması ve işlerin bitmesi doğrulanır. Hizmet ikinci kez sınanır. Her ikisi geçtikten sonra `mirror-local.verified` yazılır. Kullanılmayan staging overlay `--delete 0` nedeniyle tutulur; incelemeden silmeyin.
 
-**Live Mirror yarım kaldığında uzak NBD/SSHFS süreçleri ve yerel overlay çalışan VM'nin disk bağımlılığı olabilir. Kaynağı aynı anda açmayın, süreçleri veya PVE sunucusunu yeniden başlatmayın. `RECOVERY.txt` ve QMP/PVE disk yapılandırmasını inceleyin.**
+**Başarısız Live Mirror hedefi silinemediğinde NBD/SSHFS süreçleri ve yerel overlay hâlâ hedef diskin bağımlılığı olabilir. `RECOVERY.txt` ve QMP/PVE disk yapılandırmasını inceleyin.**
 
 ## Hizmet ve donanım
 
@@ -167,9 +190,11 @@ esxi2pve status /var/lib/esxi2pve/İŞ
 
 Bu komut kalıcı `state.json` dosyasını okur; canlı VM veya işin hâlâ çalıştığını sorgulamaz. Uzun QEMU işlemlerinde ilgili `.stderr`, yerel taramada `.sha256.pending` ve olay günlüğü büyür. Fark aktarımının doğrulama dosyası her grupta diske eşitlenir. Günlük rotasyonu/otomatik saklama süresi uygulanmaz; dosyaları yalnızca işlem tamamlandıktan sonra arşivleyin.
 
-Hata halinde kaynak VM/snapshotlar, yarım klonlar, hedef diskler ve gerekli SSHFS/NBD korunur. Otomatik silme, kaynak VM'yi geri açma ve kaldığı yerden sürdürme (resume) yoktur. SIGTERM/SIGKILL veya elektrik kesintisi sonrasında son durum/komut niyeti incelenmelidir. Komut zaman aşımında uzak ESXi işi sürebilir. Bu aracı systemd üzerinden çalıştıracaksanız hata halinde bağımlı NBD/SSH süreçlerinin birimin süreç grubuyla öldürülmeyeceğini ayrıca tasarlayın.
+Aktarım başarılı veya başarısız bittiğinde uygulama, kendi snapshotlarını kimlikleriyle `vim-cmd vmsvc/snapshot.remove` kullanarak en yeniden en eskiye birleştirir ve aldığı `.esxi2pve.lock` kilidini bırakır. ESXi görevlerinin bitmesini ve snapshotların listeden kalkmasını denetler. Kaynak VM yerinde kalır. Yarım kaynak klonları `resources.jsonl` envanterinde görülebilir.
 
-Kaynak `.esxi2pve.lock` kilidi işbirliğine dayalıdır; vSphere/PVE operatörlerinin veya başka yazılımların kaynak yapılandırmayı değiştirmesini engellemez. Aktarım boyunca başka snapshot/disk/donanım işlemi yapmayın. Başarıdan sonra kaynak VM ve snapshotlar saklanır; doğrulama ve geri dönüş süresi bitince yalnızca ilgili envantere göre elle temizleyin.
+Aktarım başarısızsa uygulama PVE hedefinin açıklamasındaki iş kimliğini doğrular, kendi `migrate` kilidini `qm unlock` ile kaldırır, çalışan hedefi durdurur ve `qm destroy` ile siler. Hedef açıldıysa PVE'de oluşan yeni yazmalar da silinir. Bağlanmamış disklerden yalnız bu işin tahsis ettiği doğrulanmış birimler temizlenir. Temizlik hataları diğer bağımsız adımları durdurmaz. Aktarım doğrulandıktan sonraki temizlik hatasında hedef korunur. `state.json` içindeki `transfer_verified`, `target_destroyed`, `snapshots_cleaned` ve `cleanup_errors` sonucu gösterir.
+
+Kaynak kilidi işbirliğine dayalıdır. Aktarım boyunca başka snapshot/disk/donanım işlemi yapmayın. Süreç SIGTERM/SIGKILL veya elektrik kesintisiyle durursa `RECOVERY.txt` ve komut kayıtlarından temizlik durumunu denetleyin. Otomatik kaynak yeniden başlatma veya kaldığı yerden sürdürme (resume) yoktur.
 
 ## Uyumluluk
 
@@ -179,7 +204,7 @@ Disk düzeni, konuk sürücüleri, aygıt yazılımı (firmware) ve depolama tü
 
 `read: Connection reset by peer` bir SSH/SFTP bağlantı sorununu gösterebilir. ESXi üzerinde SFTP bulunduğunu, SSH sunucu anahtarının doğrulandığını ve bağlantı hesabının VM dizinini okuyabildiğini kontrol edin. Başarısız komutun `.stderr` dosyasını ve `RECOVERY.txt` içeriğini inceleyin.
 
-Yarım kalan işin hedef VM'si ve kaynak `.esxi2pve.lock` kilidi korunur. Temizlikten önce işin bittiğini doğrulayın; `qm status VMID`, `qm config VMID`, `state.json` ve `resources.jsonl` dosyalarını inceleyin. Kullanılmayan boş kaynak kilidini yalnızca hiçbir aktarımın sahiplenmediğini doğruladıktan sonra `rmdir` ile kaldırın. Hedefi silmeye karar vermeden önce yarım diskleri ve VM durumunu değerlendirin.
+Temizlik tamamlanamadıysa `RECOVERY.txt`, `state.json` ve komut sonuçlarından hangi adımların bittiğini denetleyin. Var olan bir kaynak kilidi önceki veya eşzamanlı bir işe ait olabilir. Sahibi olan işin ve ona bağlı ESXi/PVE işlemlerinin sona erdiğini doğruladıktan sonra kalan boş kilit dizinini `rmdir` ile kaldırabilirsiniz.
 
 ## Paketler ve crates.io
 

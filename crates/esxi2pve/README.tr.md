@@ -30,9 +30,11 @@ esxi2pve migrate --method snapshot-iterative \
 
 Kaynak kapatılmadan önce onay istenir. `--start` olmadan hedef kapalı bırakılır. `--start` ile TCP sağlık denetimi zorunludur. Live Mirror ayrıca ayrı yerel geçici depolama gerektirir.
 
+`snapshot-iterative` için `--source-backend san --san-lun WWID` ile VMFS5/VMFS6 üzerindeki VMDK verisi FC üzerinden okunabilir. PVE'deki her gerekli dm-multipath LUN'u için `--san-lun` tekrarlanır. `plan` ve `migrate` eşleşen aygıtları geçici olarak salt okunur (read-only) yapar ve çıkışta ilk erişim bayrağını geri yükler. [SAN kullanım örneği](https://github.com/oktay454/esxi2pve/blob/main/README.tr.md#fibre-channel-üzerinden-san-kaynağı).
+
 Dil `ESXI2PVE_LANG > LC_ALL > LC_MESSAGES > LANG` sırasıyla seçilir. Türkçe yerel ayarlar Türkçe, diğer değerler İngilizce seçer. Örnek: `ESXI2PVE_LANG=tr esxi2pve --help`.
 
-Günlükler `/var/log/esxi2pve`, iş durumu `/var/lib/esxi2pve` altında tutulur. Hata halinde `RECOVERY.txt`, `state.json` ve komut çıktılarını inceleyin. Kaynak ve hedefi aynı anda açmayın. Otomatik sürdürme veya kaynağı yeniden başlatma uygulanmaz.
+Terminal disk başına aktarılan miktarı, toplamı ve ortalama hızı gösterir. Fark aktarımında bu miktar doğrulanan baytlardır. Günlükler `/var/log/esxi2pve`, iş durumu `/var/lib/esxi2pve` altında tutulur. İş sonunda kendi snapshotları birleştirilir ve kaynak kilidi bırakılır. Aktarım başarısızsa işin oluşturduğu hedef VM, açıldıktan sonra aldığı yazmalarla birlikte silinir. Temizlik sonuçları için `RECOVERY.txt`, `state.json` ve komut çıktılarını inceleyin.
 
 Uyumluluk sınırları, depolama gereksinimleri, sabit derleme ve kurtarma adımları için [tam kullanım belgesini](https://github.com/oktay454/esxi2pve/blob/main/README.tr.md) okuyun.
 

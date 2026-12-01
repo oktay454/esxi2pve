@@ -1,14 +1,16 @@
-//! Dört yöntemi yöneten aktarım durum makinesi. Hata anında veri kaynaklarını korur.
+//! Dört yöntemi yöneten aktarım durum makinesi.
 use crate::{
-	Config, DeltaEngine, Error, Method, Result,
+	Config, DeltaEngine, Error, Method, Result, SourceBackend,
 	disk::{self, Qmp},
 	ensure,
 	json::{self, Value},
 	process::{self, CommandExecutor, CommandSpec, Journal, ProcessExecutor},
+	progress::{self, CopyProgress, CopyTool},
+	san::{self, San},
 	vmware::{self, Manifest},
 };
 use std::{
-	collections::BTreeSet,
+	collections::{BTreeMap, BTreeSet},
 	fs::{self, File, OpenOptions},
 	io::{self, IsTerminal, Write},
 	net::TcpStream,
@@ -19,6 +21,9 @@ use std::{
 };
 const BLOCK: u64 = 64 * 1024 * 1024;
 type HealthCallback = Box<dyn FnMut(u32) -> Result<bool>>;
+
+#[path = "migration_cleanup.rs"]
+mod cleanup;
 
 #[derive(Debug)]
 pub struct Report {
@@ -67,16 +72,7 @@ impl<E: CommandExecutor> Migration<E> {
 		)?;
 		let mut engine = Engine::new(self.config, self.executor, self.health)?;
 		let result = engine.perform();
-		if let Err(error) = result {
-			let message = tr!(
-				"{error}; kaynaklar korundu. Kurtarma: {}",
-				engine.journal.dir.join("RECOVERY.txt").display(),
-				error = error
-			);
-			let _ = engine.journal.log("ERROR", &message);
-			let _ = engine.save_state();
-			return Err(Error(message));
-		}
+		engine.finish(result)?;
 		Ok(Report {
 			job: engine.job,
 			phase: engine.journal.phase,
@@ -98,6 +94,10 @@ struct Nbd {
 	socket: PathBuf,
 	stopped: bool,
 }
+struct AppliedSan {
+	fingerprint: String,
+	parent: Option<String>,
+}
 struct Engine<E: CommandExecutor> {
 	cfg: Config,
 	journal: Journal<E>,
@@ -106,22 +106,33 @@ struct Engine<E: CommandExecutor> {
 	log_file: PathBuf,
 	mount: PathBuf,
 	ssh: Vec<String>,
+	ssh_connected: bool,
 	vmx: String,
 	initial: Option<Manifest>,
 	current: Option<Manifest>,
 	sizes: Vec<u64>,
 	targets: Vec<Target>,
 	overlays: Vec<Target>,
+	allocated_volumes: BTreeSet<String>,
 	applied: Vec<String>,
+	san: Option<San>,
+	san_applied: Vec<AppliedSan>,
 	nbds: Vec<Nbd>,
+	nbd_start_pending: Option<PathBuf>,
 	created: bool,
 	create_attempted: bool,
+	target_destroyed: bool,
+	transfer_verified: bool,
+	cleanup_errors: Vec<String>,
 	mount_attempted: bool,
 	mount_established: bool,
 	shutdown_attempted: bool,
 	start_attempted: bool,
+	snapshots: Vec<(String, Option<u32>)>,
+	snapshots_cleaned: bool,
 	source_lock: String,
 	source_lock_held: bool,
+	source_lock_release_attempted: bool,
 	downtime_start: u64,
 	first_ready: Option<u64>,
 	local_lock: Option<File>,
@@ -168,22 +179,33 @@ impl<E: CommandExecutor> Engine<E> {
 			log_file,
 			mount,
 			ssh: Vec::new(),
+			ssh_connected: false,
 			vmx: String::new(),
 			initial: None,
 			current: None,
 			sizes: Vec::new(),
 			targets: Vec::new(),
 			overlays: Vec::new(),
+			allocated_volumes: BTreeSet::new(),
 			applied: Vec::new(),
+			san: None,
+			san_applied: Vec::new(),
 			nbds: Vec::new(),
+			nbd_start_pending: None,
 			created: false,
 			create_attempted: false,
+			target_destroyed: false,
+			transfer_verified: false,
+			cleanup_errors: Vec::new(),
 			mount_attempted: false,
 			mount_established: false,
 			shutdown_attempted: false,
 			start_attempted: false,
+			snapshots: Vec::new(),
+			snapshots_cleaned: false,
 			source_lock: String::new(),
 			source_lock_held: false,
+			source_lock_release_attempted: false,
 			downtime_start: 0,
 			first_ready: None,
 			local_lock: None,
@@ -210,6 +232,7 @@ impl<E: CommandExecutor> Engine<E> {
 		let state = json::object([
 			("job", json::text(&self.job)),
 			("method", json::text(self.cfg.method.name())),
+			("source_backend", json::text(self.cfg.source_backend.name())),
 			(
 				"verification",
 				json::text(self.cfg.transfer.verification.name()),
@@ -220,6 +243,13 @@ impl<E: CommandExecutor> Engine<E> {
 			("esxi_vmid", json::number(self.cfg.esxi_vmid as u64)),
 			("vmid", json::number(self.cfg.vmid as u64)),
 			("target_created", Value::Bool(self.created)),
+			("target_destroyed", Value::Bool(self.target_destroyed)),
+			("transfer_verified", Value::Bool(self.transfer_verified)),
+			("snapshots_cleaned", Value::Bool(self.snapshots_cleaned)),
+			(
+				"cleanup_errors",
+				Value::Array(self.cleanup_errors.iter().map(json::text).collect()),
+			),
 			(
 				"target_create_attempted",
 				Value::Bool(self.create_attempted),
@@ -233,6 +263,10 @@ impl<E: CommandExecutor> Engine<E> {
 			("target_start_attempted", Value::Bool(self.start_attempted)),
 			("source_lock", json::text(&self.source_lock)),
 			("source_lock_held", Value::Bool(self.source_lock_held)),
+			(
+				"source_lock_release_attempted",
+				Value::Bool(self.source_lock_release_attempted),
+			),
 			("mount", json::text(self.mount.to_string_lossy())),
 			("run_dir", json::text(self.run.to_string_lossy())),
 			("downtime_start_epoch", json::number(self.downtime_start)),
@@ -244,7 +278,7 @@ impl<E: CommandExecutor> Engine<E> {
 		process::atomic_write(&self.journal.dir.join("state.json"), state.encode())?;
 		let yes_no = |value| if value { tr!("EVET") } else { tr!("HAYIR") };
 		let mut note = tr!(
-			"İş: {}\nYöntem: {}\nAşama: {}\nESXi: {} VMID {}\nPVE VMID: {}\n\nHedef oluşturma komutu denendi: {}\nHedef oluşturulduğu doğrulandı: {}\nHedef başlatma komutu denendi: {}\nKaynak kapama komutu denendi: {}\nSSHFS bağlama denendi: {}\nSSHFS bağlantısı doğrulandı: {}\nKaynak kilidi alındığı doğrulandı: {}\n",
+			"İş: {}\nYöntem: {}\nAşama: {}\nESXi: {} VMID {}\nPVE VMID: {}\n\nHedef oluşturma komutu denendi: {}\nHedef oluşturulduğu doğrulandı: {}\nHedef başlatma komutu denendi: {}\nKaynak kapama komutu denendi: {}\nSSHFS bağlama denendi: {}\nSSHFS bağlantısı doğrulandı: {}\nBu işin kaynak kilidi son doğrulanan durumda tutuluyor: {}\n",
 			self.job,
 			self.cfg.method.name(),
 			self.journal.phase,
@@ -259,7 +293,13 @@ impl<E: CommandExecutor> Engine<E> {
 			yes_no(self.mount_established),
 			yes_no(self.source_lock_held)
 		);
-		if !self.create_attempted {
+		if self.target_destroyed {
+			note.push_str(&tr!("Bu işin oluşturduğu hedef VM silindi.\n"));
+		} else if self.transfer_verified {
+			note.push_str(&tr!(
+				"Aktarım doğrulandı. Varsa temizlik hatalarını aşağıda inceleyin.\n"
+			));
+		} else if !self.create_attempted {
 			note.push_str(&tr!("Bu iş hedef VM oluşturma aşamasına ulaşmadı.\n"));
 		} else if !self.start_attempted {
 			note.push_str(&tr!(
@@ -275,14 +315,31 @@ impl<E: CommandExecutor> Engine<E> {
 		}
 		if self.cfg.method == Method::LiveMirror
 			&& self.start_attempted
+			&& !self.target_destroyed
 			&& !self.journal.dir.join("mirror-local.verified").is_file()
 		{
 			note.push_str(&tr!("Live Mirror henüz bağımsız hedefi doğrulamadı. {} altındaki NBD/SSHFS ve staging overlay hedef diskin parçası olabilir. Bağımlılıklar incelenmeden bu süreçleri veya sunucuyu yeniden başlatmayın.\n", self.run.display()));
 		}
 		if !self.source_lock.is_empty() {
 			note.push_str(&tr!("Kaynak kilidi yolu: {}\n", self.source_lock));
+			note.push_str(&tr!(
+				"Kaynak kilidini bırakma komutu denendi: {}\n",
+				yes_no(self.source_lock_release_attempted)
+			));
 		}
-		note.push_str(&tr!("\nKomutların tam çıktısı commands/ altında, kaynak envanteri resources.jsonl içindedir.\nHata halinde kaynak, snapshot ve yarım hedefler otomatik silinmez.\nÖnce ESXi/PVE güç ve disk yapılandırmasını doğrulayın; incelemeden qm unlock/başlatma/silme yapmayın.\nYalnızca bitmiş işe ait boş kilit, o işin veya bağımlı süreçlerin çalışmadığı doğrulandıktan sonra kaldırılabilir.\nKomut zaman aşımında veya SIGTERM/SIGKILL sonrasında uzaktaki işler devam ediyor olabilir.\nYeni çalıştırma kaldığı yerden sürdürmez (resume yok); tamamlanma: phase=completed.\n"));
+		if !self.snapshots.is_empty() {
+			note.push_str(&tr!(
+				"Bu işin snapshot temizliği doğrulandı: {}\n",
+				yes_no(self.snapshots_cleaned)
+			));
+		}
+		for error in &self.cleanup_errors {
+			note.push_str(&tr!("Temizlik hatası: {error}\n", error = error));
+		}
+		if self.cfg.source_backend == SourceBackend::San {
+			note.push_str(&tr!("SAN kaynak aygıtlarının ilk erişim durumu resources.jsonl içindeki san-ro-initial kayıtlarında, doğrulanan geri yüklemeler san-ro-restored kayıtlarındadır.\n"));
+		}
+		note.push_str(&tr!("\nKomutların tam çıktısı commands/ altında, kaynak envanteri resources.jsonl içindedir.\nKomut zaman aşımında veya süreç kesildiğinde bağlı işlemler sürebilir. Kalan kaynaklarda işlem yapmadan önce ESXi/PVE görevlerini ve VM durumunu denetleyin.\nYeni çalıştırma kaldığı yerden sürdürmez (resume yok); tamamlanma: phase=completed.\n"));
 		process::atomic_write(&self.journal.dir.join("RECOVERY.txt"), note)?;
 		Ok(())
 	}
@@ -313,17 +370,15 @@ impl<E: CommandExecutor> Engine<E> {
 			euid == "0",
 			tr!("Hedef PVE düğümünde root olarak çalıştırın"),
 		)?;
-		let mut tools = vec![
-			"ssh",
-			"sshfs",
-			"qemu-img",
-			"qemu-nbd",
-			"qm",
-			"pvesm",
-			"fusermount3",
-			"findmnt",
-			"kill",
-		];
+		let mut tools = vec!["ssh", "qemu-img", "qemu-nbd", "qm", "pvesm", "kill"];
+		if self.cfg.execute {
+			tools.push("pvenode");
+		}
+		if self.cfg.source_backend == SourceBackend::Sshfs {
+			tools.extend(["sshfs", "fusermount3", "findmnt"]);
+		} else {
+			tools.extend(["blockdev", "findmnt"]);
+		}
 		tools.sort_unstable();
 		let missing: Vec<_> = tools
 			.into_iter()
@@ -362,13 +417,7 @@ impl<E: CommandExecutor> Engine<E> {
 			.map_err(|_| Error(tr!("Hedef VMID başka aktarım tarafından kilitli")))?;
 		self.local_lock = Some(file);
 		// qm list başarısızsa mevcut VM yok varsayımı yapılmaz.
-		let list = self.journal.run("qm", ["list"])?;
-		let exists = list.lines().skip(1).any(|l| {
-			l.split_whitespace()
-				.next()
-				.and_then(|s| s.parse::<u32>().ok())
-				== Some(self.cfg.vmid)
-		});
+		let exists = self.target_exists()?;
 		ensure(!exists, tr!("Hedef VMID zaten var; üzerine yazılmadı"))
 	}
 	fn connect(&mut self) -> Result<()> {
@@ -440,6 +489,7 @@ impl<E: CommandExecutor> Engine<E> {
 			spec.interactive = true;
 			self.journal.run_spec(spec)?;
 		}
+		self.ssh_connected = true;
 		for tool in [
 			"vim-cmd",
 			"vmkfstools",
@@ -525,16 +575,31 @@ impl<E: CommandExecutor> Engine<E> {
 		self.current = Some(manifest);
 		Ok(())
 	}
-	fn inspect(&mut self) -> Result<()> {
+	fn source_vmx(&mut self, record: &str) -> Result<String> {
 		let text = self.remote(&[
 			"vim-cmd",
 			"vmsvc/get.config",
 			&self.cfg.esxi_vmid.to_string(),
 		])?;
-		process::write_private(&self.journal.dir.join("source-config.txt"), &text)?;
+		process::write_private(&self.journal.dir.join(record), &text)?;
 		let path = vmware::config_path(&text)?;
 		let path = self.remote(&["readlink", "-f", &path])?;
-		self.vmx = vmware::safe_remote(path.trim())?;
+		vmware::safe_remote(path.trim())
+	}
+	fn snapshot_text(&mut self) -> Result<String> {
+		let text = self.remote(&[
+			"vim-cmd",
+			"vmsvc/snapshot.get",
+			&self.cfg.esxi_vmid.to_string(),
+		])?;
+		ensure(
+			text.lines().any(|line| line.trim() == "Get Snapshot:"),
+			tr!("Snapshot listesi geçersiz"),
+		)?;
+		Ok(text)
+	}
+	fn inspect(&mut self) -> Result<()> {
+		self.vmx = self.source_vmx("source-config.txt")?;
 		self.refresh("initial")?;
 		self.initial = self.current.clone();
 		for (i, path) in self.paths().iter().enumerate() {
@@ -550,13 +615,9 @@ impl<E: CommandExecutor> Engine<E> {
 			)?;
 			self.sizes.push(descriptor.size);
 		}
-		let snapshots = self.remote(&[
-			"vim-cmd",
-			"vmsvc/snapshot.get",
-			&self.cfg.esxi_vmid.to_string(),
-		])?;
+		let snapshots = self.snapshot_text()?;
 		ensure(
-			!snapshots.contains("Snapshot Id"),
+			vmware::snapshot_inventory(&snapshots)?.is_empty(),
 			tr!("Başlangıçta snapshot var; yabancı snapshot korunur"),
 		)?;
 		let on = self.source_state()?;
@@ -630,6 +691,8 @@ impl<E: CommandExecutor> Engine<E> {
 		let mut args = vec![
 			"create".into(),
 			self.vmid(),
+			"--description".into(),
+			self.target_marker(),
 			"--name".into(),
 			self.cfg
 				.name
@@ -705,6 +768,423 @@ impl<E: CommandExecutor> Engine<E> {
 	fn validate(&self, path: &Path) -> Result<vmware::Descriptor> {
 		vmware::validate_descriptor(path, &self.mount, 0)
 	}
+	fn san_csv(&mut self) -> Result<String> {
+		self.remote(&[
+			"esxcli",
+			"--formatter=csv",
+			"storage",
+			"vmfs",
+			"extent",
+			"list",
+		])
+	}
+	fn discover_san(&mut self) -> Result<()> {
+		let csv = self.san_csv()?;
+		self.san = Some(San::discover(
+			&csv,
+			&self.paths(),
+			&self.cfg.san_luns,
+			Path::new("/run/esxi2pve-san"),
+		)?);
+		self.check_san_storage()?;
+		let san = self
+			.san
+			.as_mut()
+			.ok_or_else(|| Error(tr!("SAN kaynağı hazırlanmadı")))?;
+		san.protect(&mut self.journal)?;
+		san.load()?;
+		for (version, uuid, ordinal, wwid, partition, path) in san.inventory() {
+			self.journal.resource(
+				"san-extent",
+				&[
+					uuid,
+					&version.to_string(),
+					&ordinal.to_string(),
+					wwid,
+					&partition.to_string(),
+					&path.to_string_lossy(),
+				],
+			)?;
+			self.journal.log(
+				"INFO",
+				&tr!(
+					"SAN VMFS{version} {uuid} extent {ordinal}: WWID {wwid}, bölüm {partition}, {} (salt okunur)",
+					path.display(),
+					version = version,
+					uuid = uuid,
+					ordinal = ordinal,
+					wwid = wwid,
+					partition = partition
+				),
+			)?;
+		}
+		self.check_san_images("plan")
+	}
+	fn refresh_san(&mut self) -> Result<()> {
+		if self.san.is_some() {
+			let paths = self.paths();
+			let csv = self.san_csv()?;
+			if let Some(san) = &mut self.san {
+				san.refresh(&csv, &paths, &self.cfg.san_luns)?;
+			}
+		}
+		Ok(())
+	}
+	fn san_chain(&mut self, i: usize, source: &str, parent: Option<&str>) -> Result<san::Chain> {
+		san::Chain::load(source, self.sizes[i], parent, |path, kind| {
+			let reference = match kind {
+				san::FileKind::Descriptor => self.remote(&["cat", path])?,
+				san::FileKind::Extent => self.remote(&["stat", "-c", "%s", path])?,
+			};
+			let file = self
+				.san
+				.as_ref()
+				.ok_or_else(|| Error(tr!("SAN kaynağı hazırlanmadı")))?
+				.file(path)?;
+			Ok((file, Some(reference)))
+		})
+	}
+	fn expose_san(&mut self, chain: san::Chain, label: &str, i: usize) -> Result<san::Image> {
+		let directory = self.journal.dir.join(format!("san-{label}-{i}"));
+		let socket = self.run.join("san-ext.sock");
+		self.journal.resource(
+			"san-nbd-intent",
+			&[&socket.to_string_lossy(), &directory.to_string_lossy()],
+		)?;
+		chain.expose(directory, &socket)
+	}
+	fn close_san<T>(&mut self, image: san::Image, result: Result<T>) -> Result<T> {
+		let close = image.close();
+		if let Err(e) = &close {
+			self.journal.log("ERROR", &e.to_string())?;
+		}
+		let value = result?;
+		close?;
+		Ok(value)
+	}
+	fn image_cmd(
+		&mut self,
+		args: impl IntoIterator<Item = impl Into<String>>,
+		workdir: Option<&Path>,
+	) -> Result<String> {
+		self.journal.run_spec(
+			CommandSpec::new("qemu-img", args, self.cfg.command_timeout).in_directory(workdir),
+		)
+	}
+	fn check_san_capacity(&mut self, i: usize, image: &san::Image) -> Result<()> {
+		let info = self.image_cmd(
+			["info", "--output=json", "-f", "vmdk", &image.spec],
+			Some(&image.directory),
+		)?;
+		ensure(
+			json::parse(&info)?.get("virtual-size")?.integer()? == self.sizes[i],
+			tr!("QEMU SAN VMDK kapasitesi uyuşmuyor"),
+		)
+	}
+	fn check_san_images(&mut self, label: &str) -> Result<()> {
+		for (i, path) in self.paths().iter().enumerate() {
+			let chain = self.san_chain(i, path, None)?;
+			let img = self.expose_san(chain, label, i)?;
+			let result = self.check_san_capacity(i, &img);
+			self.close_san(img, result)?;
+		}
+		Ok(())
+	}
+	fn recheck_san_chain(
+		&mut self,
+		i: usize,
+		source: &str,
+		parent: Option<&str>,
+		expected: &str,
+	) -> Result<()> {
+		if let Some(san) = &mut self.san {
+			san.load()?;
+		}
+		ensure(
+			self.san_chain(i, source, parent)?.fingerprint == expected,
+			tr!("Aktarım sırasında SAN VMDK dosyası veya ayırma haritası değişti"),
+		)
+	}
+	fn check_san_storage(&mut self) -> Result<()> {
+		let store = self.cfg.storage.clone();
+		let (kind, _) = self.storage(&store)?;
+		let mut tools = Vec::new();
+		if matches!(kind.as_str(), "lvm" | "lvmthin") {
+			tools.push("pvs");
+		}
+		if matches!(
+			kind.as_str(),
+			"dir" | "nfs" | "cifs" | "cephfs" | "btrfs" | "glusterfs"
+		) {
+			tools.push("findmnt");
+		}
+		if kind == "zfspool" {
+			tools.push("zpool");
+		}
+		for tool in tools {
+			ensure(
+				process::find_program(tool),
+				tr!("Eksik araçlar: {}. Paket kurulmadı.", tool),
+			)?;
+		}
+		let cfg = self.pve_storage_config(&store, &kind)?;
+		match kind.as_str() {
+			"lvm" | "lvmthin" => {
+				let vg = cfg
+					.get("vgname")
+					.ok_or_else(|| Error(tr!("PVE hedef LVM birim grubu adı geçersiz")))?;
+				ensure(
+					!vg.is_empty()
+						&& vg.len() <= 127 && vg
+						.bytes()
+						.all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)),
+					tr!("PVE hedef LVM birim grubu adı geçersiz"),
+				)?;
+				let pvs = self.journal.run(
+					"pvs",
+					[
+						"--readonly",
+						"--reportformat",
+						"json",
+						"--select",
+						&format!("vg_name={vg}"),
+						"-o",
+						"pv_name,vg_name",
+					],
+				)?;
+				let pvs = json::parse(&pvs)?;
+				let mut found = false;
+				for report in pvs.get("report")?.array()? {
+					for pv in report.get("pv")?.array()? {
+						let path = Path::new(pv.get("pv_name")?.string()?.trim());
+						ensure(
+							path.is_absolute() && pv.get("vg_name")?.string()?.trim() == vg,
+							tr!("PVE hedef LVM fiziksel aygıtı belirlenemedi"),
+						)?;
+						self.check_san_target_path(path)?;
+						found = true;
+					}
+				}
+				ensure(found, tr!("PVE hedef LVM fiziksel aygıtı belirlenemedi"))
+			}
+			"zfspool" => {
+				let dataset = cfg
+					.get("pool")
+					.ok_or_else(|| Error(tr!("PVE hedef ZFS havuzu geçersiz")))?;
+				let pool = dataset.split('/').next().unwrap_or("");
+				ensure(
+					crate::config::identifier(pool),
+					tr!("PVE hedef ZFS havuzu geçersiz"),
+				)?;
+				self.check_zpool_target(pool)
+			}
+			"dir" | "nfs" | "cifs" | "cephfs" | "btrfs" | "glusterfs" => {
+				let path = cfg
+					.get("path")
+					.ok_or_else(|| Error(tr!("PVE hedef dosya sistemi aygıtı belirlenemedi")))?;
+				ensure(
+					Path::new(path).is_absolute(),
+					tr!("PVE hedef dosya sistemi aygıtı belirlenemedi"),
+				)?;
+				let mount = self.journal.run(
+					"findmnt",
+					[
+						"--evaluate",
+						"--noheadings",
+						"--output",
+						"SOURCE,FSTYPE",
+						"--target",
+						path,
+					],
+				)?;
+				let mut columns = mount.split_whitespace();
+				let source = columns.next().unwrap_or("");
+				let filesystem = columns.next().unwrap_or("");
+				ensure(
+					!source.is_empty() && !filesystem.is_empty() && columns.next().is_none(),
+					tr!("PVE hedef dosya sistemi aygıtı belirlenemedi"),
+				)?;
+				match filesystem {
+					"zfs" => {
+						let pool = source.split('/').next().unwrap_or("");
+						ensure(
+							crate::config::identifier(pool),
+							tr!("PVE hedef ZFS havuzu geçersiz"),
+						)?;
+						self.check_zpool_target(pool)
+					}
+					"btrfs" => self.check_btrfs_target(path),
+					_ if source.starts_with("/dev/") => {
+						self.check_san_target_path(Path::new(source))
+					}
+					_ => Err(Error(tr!(
+						"SAN hedef depolama fiziksel aygıtı doğrulanamadı: {} ({})",
+						kind,
+						filesystem
+					))),
+				}
+			}
+			_ => Err(Error(tr!(
+				"SAN hedef depolama türü güvenli biçimde doğrulanamıyor: {}",
+				kind
+			))),
+		}
+	}
+	fn pve_storage_config(
+		&self,
+		storage: &str,
+		expected_kind: &str,
+	) -> Result<BTreeMap<String, String>> {
+		let config = fs::read_to_string("/etc/pve/storage.cfg")?;
+		let storage_kinds = [
+			"btrfs",
+			"cephfs",
+			"cifs",
+			"dir",
+			"esxi",
+			"glusterfs",
+			"iscsi",
+			"iscsidirect",
+			"lvm",
+			"lvmthin",
+			"nfs",
+			"pbs",
+			"rbd",
+			"zfspool",
+		];
+		let mut active = false;
+		let mut found = 0;
+		let mut kind = "";
+		let mut fields = BTreeMap::new();
+		for line in config.lines() {
+			let line = line.trim();
+			if line.is_empty() || line.starts_with('#') {
+				continue;
+			}
+			if let Some((candidate, name)) = line.split_once(": ")
+				&& storage_kinds.contains(&candidate)
+			{
+				active = name == storage;
+				if active {
+					found += 1;
+					kind = candidate;
+				}
+				continue;
+			}
+			if active {
+				let mut parts = line.splitn(2, char::is_whitespace);
+				let key = parts.next().unwrap_or("");
+				let value = parts.next().unwrap_or("").trim();
+				ensure(
+					!key.is_empty()
+						&& !value.is_empty()
+						&& fields.insert(key.into(), value.into()).is_none(),
+					tr!(
+						"PVE hedef depolama yapılandırması doğrulanamadı: {}",
+						storage
+					),
+				)?;
+			}
+		}
+		ensure(
+			found == 1 && kind == expected_kind,
+			tr!(
+				"PVE hedef depolama yapılandırması doğrulanamadı: {}",
+				storage
+			),
+		)?;
+		Ok(fields)
+	}
+	fn check_san_target_path(&self, path: &Path) -> Result<()> {
+		self.san
+			.as_ref()
+			.ok_or_else(|| Error(tr!("SAN kaynağı hazırlanmadı")))?
+			.check_target(path)
+	}
+	fn check_zpool_target(&mut self, pool: &str) -> Result<()> {
+		ensure(
+			process::find_program("zpool"),
+			tr!("Eksik araçlar: {}. Paket kurulmadı.", "zpool"),
+		)?;
+		let report = self.journal.run("zpool", ["status", "-P", "-L", pool])?;
+		let mut in_config = false;
+		let mut paths = BTreeSet::new();
+		for line in report.lines() {
+			if line.trim() == "config:" {
+				in_config = true;
+				continue;
+			}
+			if !in_config {
+				continue;
+			}
+			let line = line.trim();
+			if line.is_empty() && !paths.is_empty() {
+				break;
+			}
+			let fields: Vec<_> = line.split_whitespace().collect();
+			let Some(name) = fields.first().copied() else {
+				continue;
+			};
+			if name.starts_with('/') {
+				paths.insert(PathBuf::from(name));
+			} else if fields.get(1).is_some_and(|state| {
+				matches!(
+					*state,
+					"ONLINE" | "DEGRADED" | "FAULTED" | "OFFLINE" | "UNAVAIL" | "REMOVED"
+				)
+			}) && name != pool
+				&& !matches!(name, "logs" | "cache" | "spares" | "special" | "dedup")
+				&& ![
+					"mirror-",
+					"raidz",
+					"draid",
+					"spare-",
+					"replacing-",
+					"indirect-",
+				]
+				.iter()
+				.any(|prefix| name.starts_with(prefix))
+			{
+				return Err(Error(tr!("PVE hedef ZFS aygıtı belirlenemedi")));
+			}
+		}
+		ensure(!paths.is_empty(), tr!("PVE hedef ZFS aygıtı belirlenemedi"))?;
+		for path in paths {
+			self.check_san_target_path(&path)?;
+		}
+		Ok(())
+	}
+	fn check_btrfs_target(&mut self, path: &str) -> Result<()> {
+		ensure(
+			process::find_program("btrfs"),
+			tr!("Eksik araçlar: {}. Paket kurulmadı.", "btrfs"),
+		)?;
+		let report = self
+			.journal
+			.run("btrfs", ["filesystem", "show", "--raw", path])?;
+		let devices: Vec<_> = report
+			.lines()
+			.filter_map(|line| {
+				line.split_once(" path ")
+					.map(|(_, path)| PathBuf::from(path.trim()))
+			})
+			.collect();
+		let total = report.lines().find_map(|line| {
+			let fields: Vec<_> = line.split_whitespace().collect();
+			(fields.len() >= 3 && fields[0] == "Total" && fields[1] == "devices")
+				.then(|| fields[2].parse::<usize>().ok())
+				.flatten()
+		});
+		ensure(
+			total.is_some_and(|count| count > 0 && count == devices.len())
+				&& devices.iter().all(|path| path.is_absolute()),
+			tr!("PVE hedef Btrfs aygıtları belirlenemedi"),
+		)?;
+		for path in devices {
+			self.check_san_target_path(&path)?;
+		}
+		Ok(())
+	}
 	fn source_space(&mut self, path: &str, required: u64) -> Result<()> {
 		let text = self.remote(&["esxcli", "--formatter=csv", "storage", "filesystem", "list"])?;
 		let free = vmware::source_free(&text, path)?;
@@ -732,6 +1212,7 @@ impl<E: CommandExecutor> Engine<E> {
 		}
 		let name = format!("esxi2pve-{}-{label}", self.job);
 		self.journal.resource("snapshot-intent", &[&name])?;
+		self.snapshots.push((name.clone(), None));
 		self.remote(&[
 			"vim-cmd",
 			"vmsvc/snapshot.create",
@@ -741,18 +1222,18 @@ impl<E: CommandExecutor> Engine<E> {
 			"0",
 			"1",
 		])?;
-		let text = self.remote(&[
-			"vim-cmd",
-			"vmsvc/snapshot.get",
-			&self.cfg.esxi_vmid.to_string(),
-		])?;
+		let text = self.snapshot_text()?;
 		let id = vmware::snapshot_id(&text, &name)?;
+		if let Some((_, recorded)) = self.snapshots.last_mut() {
+			*recorded = id.parse().ok();
+		}
 		self.journal.resource("snapshot", &[&id, &name])?;
 		self.refresh(&format!("snapshot-{label}"))?;
 		ensure(
 			before.iter().zip(self.paths()).all(|(a, b)| a != &b),
 			tr!("Snapshot bütün diskleri yeni descriptor'a geçirmedi"),
 		)?;
+		self.refresh_san()?;
 		self.journal.log(
 			"INFO",
 			&tr!(
@@ -782,6 +1263,7 @@ impl<E: CommandExecutor> Engine<E> {
 		while now.elapsed() < self.cfg.shutdown_timeout {
 			if !self.source_state()? {
 				self.refresh("stopped")?;
+				self.refresh_san()?;
 				return self
 					.journal
 					.log("INFO", &tr!("Kaynak kapalı; zorla kapatma/reset yapılmadı"));
@@ -827,6 +1309,7 @@ impl<E: CommandExecutor> Engine<E> {
 			],
 		)?;
 		let volume = vmware::allocated_volume(&text, &store)?;
+		self.allocated_volumes.insert(volume.clone());
 		self.journal.resource("volume", &[&volume, format])?;
 		let path = PathBuf::from(self.journal.run("pvesm", ["path", &volume])?.trim());
 		ensure(
@@ -850,6 +1333,9 @@ impl<E: CommandExecutor> Engine<E> {
 				tr!("Staging gerçek yerel dosya sisteminde değil"),
 			)?;
 		} else {
+			if let Some(san) = &self.san {
+				san.check_target(&path)?;
+			}
 			disk::target_size(&path, self.sizes[i])?;
 		}
 		Ok(Target { volume, path })
@@ -869,6 +1355,9 @@ impl<E: CommandExecutor> Engine<E> {
 		self.journal.resource("clone-intent", &[&clone])?;
 		self.remote(&["vmkfstools", "-i", source, &clone, "-d", "thin"])?;
 		self.journal.resource("clone", &[&clone])?;
+		if self.san.is_some() {
+			return Ok(clone);
+		}
 		let path = self.local(&clone)?;
 		let descriptor = self.validate(&path)?;
 		ensure(
@@ -944,11 +1433,45 @@ impl<E: CommandExecutor> Engine<E> {
 		Ok(hashes)
 	}
 	fn full_copy(&mut self, i: usize, source: &str) -> Result<()> {
-		let local = self.local(source)?;
-		let d = self.validate(&local)?;
-		ensure(d.size == self.sizes[i], tr!("Kaynak kapasitesi değişti"))?;
+		if let Some(san) = &mut self.san {
+			san.load()?;
+			let chain = self.san_chain(i, source, None)?;
+			let fingerprint = chain.fingerprint.clone();
+			let image = self.expose_san(chain, "full", i)?;
+			let result = self
+				.check_san_capacity(i, &image)
+				.and_then(|()| self.copy_full_image(i, &image.spec, Some(&image.directory)));
+			self.close_san(image, result)?;
+			self.recheck_san_chain(i, source, None, &fingerprint)?;
+		} else {
+			let local = self.local(source)?;
+			let d = self.validate(&local)?;
+			ensure(d.size == self.sizes[i], tr!("Kaynak kapasitesi değişti"))?;
+			self.copy_full_image(i, &local.to_string_lossy(), None)?;
+		}
+		self.hash_target(i)?;
+		self.journal
+			.resource("full-copy-verified", &[&i.to_string(), source])
+	}
+	fn copy_full_image(&mut self, i: usize, source: &str, workdir: Option<&Path>) -> Result<()> {
 		let target = self.targets[i].path.clone();
-		self.journal.run(
+		let plan = self
+			.image_cmd(["map", "--output=json", "-f", "vmdk", source], workdir)
+			.and_then(|text| progress::estimated_copy_bytes(&text, self.sizes[i]));
+		let estimate = match plan {
+			Ok(bytes) => Some(bytes),
+			Err(error) => {
+				self.journal.log(
+					"WARN",
+					&tr!(
+						"Tam kopyanın bayt miktarı hesaplanamadı: {error}",
+						error = error
+					),
+				)?;
+				None
+			}
+		};
+		let spec = CommandSpec::new(
 			"qemu-img",
 			[
 				"convert",
@@ -958,17 +1481,20 @@ impl<E: CommandExecutor> Engine<E> {
 				"vmdk",
 				"-O",
 				"raw",
-				&local.to_string_lossy(),
+				source,
 				&target.to_string_lossy(),
 			],
-		)?;
+			self.cfg.command_timeout,
+		)
+		.in_directory(workdir);
+		self.journal
+			.run_copy(spec, CopyProgress::new(i, CopyTool::Convert(estimate)))?;
 		File::options()
 			.read(true)
 			.write(true)
 			.open(&target)?
 			.sync_all()?;
-		self.journal.run(
-			"qemu-img",
+		self.image_cmd(
 			[
 				"compare",
 				"-p",
@@ -976,15 +1502,23 @@ impl<E: CommandExecutor> Engine<E> {
 				"vmdk",
 				"-F",
 				"raw",
-				&local.to_string_lossy(),
+				source,
 				&target.to_string_lossy(),
 			],
+			workdir,
 		)?;
-		self.hash_target(i)?;
-		self.journal
-			.resource("full-copy-verified", &[&i.to_string(), source])
+		Ok(())
 	}
 	fn start_nbd(&mut self, i: usize, source: &Path, label: &str) -> Result<usize> {
+		self.start_nbd_in(i, &source.to_string_lossy(), label, None)
+	}
+	fn start_nbd_in(
+		&mut self,
+		i: usize,
+		source: &str,
+		label: &str,
+		workdir: Option<&Path>,
+	) -> Result<usize> {
 		let socket = self
 			.run
 			.join(format!("{label}-{i}-{}.sock", self.nbds.len()));
@@ -993,7 +1527,7 @@ impl<E: CommandExecutor> Engine<E> {
 			"nbd-intent",
 			&[&socket.to_string_lossy(), &pid_file.to_string_lossy()],
 		)?;
-		self.journal.run(
+		let spec = CommandSpec::new(
 			"qemu-nbd",
 			vec![
 				"--fork".into(),
@@ -1002,21 +1536,29 @@ impl<E: CommandExecutor> Engine<E> {
 				"--format=vmdk".into(),
 				format!("--socket={}", socket.display()),
 				format!("--pid-file={}", pid_file.display()),
-				source.to_string_lossy().into_owned(),
+				source.into(),
 			],
-		)?;
-		let pid = process::read_text(&pid_file)?
+			self.cfg.command_timeout,
+		)
+		.in_directory(workdir);
+		self.nbd_start_pending = Some(socket.clone());
+		self.journal.run_spec(spec)?;
+		self.register_nbd(socket)
+	}
+	fn register_nbd(&mut self, socket: PathBuf) -> Result<usize> {
+		let pid = process::read_text(&socket.with_extension("pid"))?
 			.trim()
 			.parse::<u32>()
 			.map_err(|_| Error(tr!("NBD PID geçersiz")))?;
 		ensure(pid > 1, tr!("NBD PID geçersiz"))?;
-		self.journal
-			.resource("nbd", &[&pid.to_string(), &socket.to_string_lossy()])?;
 		self.nbds.push(Nbd {
 			pid,
-			socket,
+			socket: socket.clone(),
 			stopped: false,
 		});
+		self.nbd_start_pending = None;
+		self.journal
+			.resource("nbd", &[&pid.to_string(), &socket.to_string_lossy()])?;
 		Ok(self.nbds.len() - 1)
 	}
 	fn stop_nbd(&mut self, index: usize) -> Result<()> {
@@ -1067,6 +1609,20 @@ impl<E: CommandExecutor> Engine<E> {
 	) -> Result<()> {
 		let fingerprint = vmware::chain_fingerprint(path, &self.mount)?;
 		let n = self.start_nbd(i, path, label)?;
+		self.copy_ranges(i, n, ranges, verified)?;
+		ensure(
+			fingerprint == vmware::chain_fingerprint(path, &self.mount)?,
+			tr!("Aktarım sırasında kaynak descriptor zinciri değişti"),
+		)?;
+		self.stop_nbd(n)
+	}
+	fn copy_ranges(
+		&mut self,
+		i: usize,
+		n: usize,
+		ranges: &[disk::Range],
+		verified: &Path,
+	) -> Result<()> {
 		let options = self.cfg.transfer.clone();
 		if options.verification == crate::transfer::Verification::Buffered {
 			self.journal.log(
@@ -1078,6 +1634,16 @@ impl<E: CommandExecutor> Engine<E> {
 		}
 		let socket = self.nbds[n].socket.clone();
 		let target = self.targets[i].path.clone();
+		let planned = ranges.iter().map(|range| range.length).sum::<u64>();
+		self.journal.progress(
+			0,
+			planned,
+			&tr!(
+				"Disk {i}: fark aktarımı; toplam {total}",
+				i = i,
+				total = progress::format_bytes(planned as f64)
+			),
+		)?;
 		let mut last_retries = 0;
 		let report = crate::transfer::copy(
 			&socket,
@@ -1104,19 +1670,15 @@ impl<E: CommandExecutor> Engine<E> {
 					progress.verified_bytes,
 					progress.planned_bytes,
 					&tr!(
-						"Disk {i}: doğrulanan {done}/{total} MiB; hız {rate:.2} MiB/sn; okuma derinliği {depth}",
+						"Disk {i}: doğrulanarak aktarılan {done} / {total}; ortalama {rate:.2} MiB/sn; okuma derinliği {depth}",
 						i = i,
-						done = progress.verified_bytes / 1048576,
-						total = progress.planned_bytes.div_ceil(1048576),
+						done = progress::format_bytes(progress.verified_bytes as f64),
+						total = progress::format_bytes(progress.planned_bytes as f64),
 						rate = rate,
 						depth = progress.queue_depth
 					),
 				)
 			},
-		)?;
-		ensure(
-			fingerprint == vmware::chain_fingerprint(path, &self.mount)?,
-			tr!("Aktarım sırasında kaynak descriptor zinciri değişti"),
 		)?;
 		self.journal.log("INFO", &tr!("Disk {i}: G/Ç tamamlandı; okuma={read:.2} sn özet={hash:.2} sn yazma={write:.2} sn fsync={sync:.2} sn doğrulama={verify:.2} sn tekrar={retries}",
 			i = i, read = report.read_ms/1000.0, hash = report.hash_ms/1000.0,
@@ -1125,8 +1687,7 @@ impl<E: CommandExecutor> Engine<E> {
 		self.journal.resource(
 			"transfer-metrics",
 			&[&verified.with_extension("metrics.jsonl").to_string_lossy()],
-		)?;
-		self.stop_nbd(n)
+		)
 	}
 	fn replay_clone(&mut self, i: usize, clone: &str, label: &str) -> Result<u64> {
 		let path = self.local(clone)?;
@@ -1197,20 +1758,14 @@ impl<E: CommandExecutor> Engine<E> {
 			.resource("clone-replay-verified", &[&i.to_string(), clone])?;
 		Ok(bytes)
 	}
-	fn replay_delta(&mut self, i: usize, source: &str, label: &str) -> Result<u64> {
-		let path = self.local(source)?;
-		self.validate(&path)?;
-		vmware::parent_link(&path, &self.local(&self.applied[i])?)?;
-		let map = self.journal.run(
-			"qemu-img",
-			[
-				"map",
-				"--output=json",
-				"-f",
-				"vmdk",
-				&path.to_string_lossy(),
-			],
-		)?;
+	fn delta_ranges(
+		&mut self,
+		i: usize,
+		source: &str,
+		label: &str,
+		workdir: Option<&Path>,
+	) -> Result<(Vec<disk::Range>, PathBuf, u64)> {
+		let map = self.image_cmd(["map", "--output=json", "-f", "vmdk", source], workdir)?;
 		process::write_private(
 			&self.journal.dir.join(format!("{label}-map-{i}.json")),
 			&map,
@@ -1227,15 +1782,56 @@ impl<E: CommandExecutor> Engine<E> {
 				bytes = bytes
 			),
 		)?;
-		if !ranges.is_empty() {
-			self.apply_ranges(
-				i,
-				&path,
-				label,
-				&ranges,
-				&file.with_extension("verified.jsonl"),
-			)?;
-		}
+		Ok((ranges, file.with_extension("verified.jsonl"), bytes))
+	}
+	fn replay_san(&mut self, i: usize, source: &str, label: &str) -> Result<u64> {
+		let parent = self.applied[i].clone();
+		let chain = self.san_chain(i, source, Some(&parent))?;
+		ensure(
+			self.san_applied.get(i).is_some_and(|applied| {
+				chain.parent_fingerprint.as_deref() == Some(applied.fingerprint.as_str())
+			}),
+			tr!("Son uygulanan SAN VMDK zinciri veya ayırma haritası değişti"),
+		)?;
+		let fingerprint = chain.fingerprint.clone();
+		let image = self.expose_san(chain, label, i)?;
+		let result = (|| {
+			let (ranges, file, bytes) =
+				self.delta_ranges(i, &image.spec, label, Some(&image.directory))?;
+			if !ranges.is_empty() {
+				let n = self.start_nbd_in(i, &image.spec, label, Some(&image.directory))?;
+				let result = self.copy_ranges(i, n, &ranges, &file);
+				let stopped = self.stop_nbd(n);
+				if let Err(e) = &stopped {
+					self.journal.log("ERROR", &e.to_string())?;
+				}
+				result?;
+				stopped?;
+			}
+			Ok(bytes)
+		})();
+		let bytes = self.close_san(image, result)?;
+		self.recheck_san_chain(i, source, Some(&parent), &fingerprint)?;
+		self.san_applied[i] = AppliedSan {
+			fingerprint,
+			parent: Some(parent),
+		};
+		Ok(bytes)
+	}
+	fn replay_delta(&mut self, i: usize, source: &str, label: &str) -> Result<u64> {
+		let bytes = if self.san.is_some() {
+			self.replay_san(i, source, label)?
+		} else {
+			let path = self.local(source)?;
+			self.validate(&path)?;
+			vmware::parent_link(&path, &self.local(&self.applied[i])?)?;
+			let (ranges, file, bytes) =
+				self.delta_ranges(i, &path.to_string_lossy(), label, None)?;
+			if !ranges.is_empty() {
+				self.apply_ranges(i, &path, label, &ranges, &file)?;
+			}
+			bytes
+		};
 		self.applied[i] = source.into();
 		self.journal
 			.resource("delta-verified", &[&i.to_string(), source])?;
@@ -1393,6 +1989,13 @@ impl<E: CommandExecutor> Engine<E> {
 		self.snapshot("initial")?;
 		self.phase("online_precopy")?;
 		for (i, path) in frozen.iter().enumerate() {
+			if self.san.is_some() {
+				let chain = self.san_chain(i, path, None)?;
+				self.san_applied.push(AppliedSan {
+					fingerprint: chain.fingerprint,
+					parent: None,
+				});
+			}
 			let clone = self.clone_disk(i, path, "initial")?;
 			self.full_copy(i, &clone)?;
 			self.release_clone(&clone)?;
@@ -1444,6 +2047,17 @@ impl<E: CommandExecutor> Engine<E> {
 				"WARN",
 				&tr!("Tur sınırında yakınsama sağlanmadı; son farkın aktarımı uzun sürebilir"),
 			)?;
+		}
+		if self.san.is_some() {
+			self.refresh_san()?;
+			for (i, path) in self.applied.clone().iter().enumerate() {
+				let upstream = self.san_applied[i].parent.clone();
+				ensure(
+					self.san_chain(i, path, upstream.as_deref())?.fingerprint
+						== self.san_applied[i].fingerprint,
+					tr!("Son uygulanan SAN VMDK zinciri veya ayırma haritası değişti"),
+				)?;
+			}
 		}
 		self.stop_source()?;
 		self.phase("snapshot_final_replay")?;
@@ -1531,7 +2145,7 @@ impl<E: CommandExecutor> Engine<E> {
 			let overlay = self.overlays[i].path.to_string_lossy().into_owned();
 			let device = self.qmp(|q| disk::active_device(&q.call("query-block")?, &overlay))?;
 			// qm, QMP mirror/pivot ve kalıcı VM yapılandırmasını birlikte yönetir.
-			self.journal.run(
+			let spec = CommandSpec::new(
 				"qm",
 				[
 					"move-disk",
@@ -1545,7 +2159,10 @@ impl<E: CommandExecutor> Engine<E> {
 					"--bwlimit",
 					&(rate * 1024).to_string(),
 				],
-			)?;
+				self.cfg.command_timeout,
+			);
+			self.journal
+				.run_copy(spec, CopyProgress::new(i, CopyTool::Mirror(self.sizes[i])))?;
 			let text = self
 				.journal
 				.run("qm", ["config", &self.vmid(), "--current", "1"])?;
@@ -1555,6 +2172,7 @@ impl<E: CommandExecutor> Engine<E> {
 					&& volume != self.overlays[i].volume,
 				tr!("Kalıcı hedef birim yanlış"),
 			)?;
+			self.allocated_volumes.insert(volume.clone());
 			self.journal.resource("mirror-target", &[&volume])?;
 			let path = self.journal.run("pvesm", ["path", &volume])?;
 			let path = path.trim().to_string();
@@ -1582,23 +2200,8 @@ impl<E: CommandExecutor> Engine<E> {
 		let mut args = self.ssh.clone();
 		args.extend(["-O".into(), "exit".into(), self.destination()]);
 		self.journal.run("ssh", args)?;
+		self.ssh_connected = false;
 		Ok(())
-	}
-	fn cleanup(&mut self) -> Result<()> {
-		self.phase("cleanup")?;
-		self.require_source_off()?;
-		for i in 0..self.nbds.len() {
-			self.stop_nbd(i)?;
-		}
-		self.unmount()?;
-		if self.source_lock_held {
-			self.remote(&["rmdir", &self.source_lock.clone()])?;
-			self.source_lock_held = false;
-			self.save_state()?;
-		}
-		self.disconnect()?;
-		self.phase("completed")?;
-		self.journal.log("INFO",&tr!("Aktarım doğrulandı. Kaynak VM/snapshotlar ve varsa staging overlay korunuyor; resources.jsonl envanterini inceleyin"))
 	}
 	fn perform(&mut self) -> Result<()> {
 		self.phase("preflight")?;
@@ -1610,20 +2213,21 @@ impl<E: CommandExecutor> Engine<E> {
 	fn perform_connected(&mut self) -> Result<()> {
 		self.phase("source_inspection")?;
 		self.inspect()?;
-		self.phase("source_mount")?;
-		self.mount()?;
+		if self.cfg.source_backend == SourceBackend::San {
+			self.phase("source_san_discovery")?;
+			self.discover_san()?;
+		} else {
+			self.phase("source_mount")?;
+			self.mount()?;
+		}
 		if !self.cfg.execute {
 			self.configure()?;
 			self.unmount()?;
 			self.disconnect()?;
-			self.phase("planned")?;
-			return self.journal.log(
-				"INFO",
-				&tr!("Plan tamamlandı; kaynak/hedef VM değiştirilmedi"),
-			);
+			return Ok(());
 		}
 		self.confirm(&tr!(
-			"{}: ESXi {}/{} → PVE {}. Uygula?",
+			"{}: ESXi {}/{} → PVE {}. Başarısız aktarımda bu işin PVE hedefi silinir. Uygula?",
 			self.cfg.method.name(),
 			self.cfg.esxi,
 			self.cfg.esxi_vmid,
@@ -1637,6 +2241,8 @@ impl<E: CommandExecutor> Engine<E> {
 		self.remote(&["mkdir", &self.source_lock.clone()])?;
 		self.source_lock_held = true;
 		self.save_state()?;
+		self.journal
+			.resource("source-lock-acquired", &[&self.source_lock])?;
 		// Kilit alındıktan sonra kaynak yeniden okunur; keşif ile uygulama arasındaki değişiklikler reddedilir.
 		let before = self.paths();
 		self.refresh("locked")?;
@@ -1644,6 +2250,11 @@ impl<E: CommandExecutor> Engine<E> {
 			before == self.paths(),
 			tr!("Kaynak disk yolları keşif sonrası değişti"),
 		)?;
+		if self.san.is_some() {
+			self.refresh_san()?;
+			self.check_san_storage()?;
+			self.check_san_images("locked")?;
+		}
 		self.phase("target_creation")?;
 		self.configure()?;
 		match self.cfg.method {
@@ -1652,7 +2263,7 @@ impl<E: CommandExecutor> Engine<E> {
 			Method::SnapshotIterative => self.snapshot_iterative()?,
 			Method::LiveMirror => self.live_mirror()?,
 		};
-		self.cleanup()
+		self.require_source_off()
 	}
 }
 

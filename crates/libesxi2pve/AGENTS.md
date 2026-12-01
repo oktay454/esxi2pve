@@ -7,9 +7,11 @@ Bu paket için önce [depo kılavuzunu](../../AGENTS.md) oku. Aşağıdaki kural
 | Dosya/modül | Değişiklik yeri |
 |---|---|
 | `src/config.rs` | Ortak seçenekler, varsayılanlar ve doğrulama |
-| `src/migration.rs` | Dört aktarım akışı, kilitler, güç durumu, snapshot/clone, kurtarma ve sağlık denetimi |
+| `src/migration.rs`, `src/migration_cleanup.rs` | Dört aktarım akışı, kilitler, güç durumu, snapshot/clone, sağlık denetimi ve iş sonu temizliği |
 | `src/process.rs` | `CommandExecutor`, süreç yürütme, kalıcı komut çıktıları ve günlükler |
+| `src/progress.rs` | QEMU ve PVE kopya ilerlemesinin terminal sunumu |
 | `src/transport.rs` | OpenSSH yapılandırma yolları ve SSHFS/FUSE seçenek aktarımı |
+| `src/san.rs`, `src/san/` | dm-multipath keşfi, VMware LVM/VMFS okuma ve özel NBD oturumu |
 | `src/vmware.rs` | VMX/VMDK/CSV/PVE ayrıştırma, yol ve parent/CID zinciri doğrulaması |
 | `src/disk.rs` | NBD/QMP yardımcıları, aralıklar, hash taraması |
 | `src/transfer.rs`, `src/transfer/` | Eşzamansız (async) okuma, sınırlı tamponlar, yazma/fsync/doğrulama ve G/Ç denetimi |
@@ -35,6 +37,8 @@ Bu paket için önce [depo kılavuzunu](../../AGENTS.md) oku. Aşağıdaki kural
 - Doğrudan geri okuma varsayılanını, hizalama/kapasite denetimini ve kaynak kapanışından önce hedef okuma desteği denetimini koru. Önbellekli okumaya geçiş açık yapılandırma ve uyarı gerektirir.
 - NBD yanıtlarını istek kimliğiyle bağla; QMP olaylarını komut yanıtı sayma. Yanlış/eksik/tekrarlı yanıtta hata yolunu izle.
 - Descriptor parent/CID ve kanonik yol kontrolleri korunmalıdır. Bir dosyayı incelemek, başka araçların onu değiştiremeyeceğini garanti etmez; yeni akışta kaynak nesli varsayımını açık tut.
+- SAN aygıtları yalnız `O_RDONLY` ve `O_DIRECT` ile açılır. Önceki neslin fiziksel eşleme parmak iziyle birlikte doğrulanmasını ve SAN NBD sunucusunun işçilerinin bitirilmesini koru.
+- SAN kaynak bayrağını `blockdev` ile değiştirirken düğümdeki WWID kilidini, doğrulanmış aygıtı ve ilk `ro` kaydını koru. Geri yüklemeleri aygıt başına dene ve doğrula. Sınamalarda `blockdev` komutlarını sahte yürütücüye gönder.
 
 ## Mesajlar ve testler
 
@@ -42,4 +46,4 @@ Yeni kullanıcı metnini `tr!` kataloğunun iki diline ekle. Yeni iş parçacı�
 
 `src/migration_tests.rs` sahte kontrol düzlemi ile gerçek yerel QEMU'yu, `tests/qemu.rs` disk/protokol tümleşimini (integration), `src/transfer/tests.rs` hata/tekrar/eşzamanlılığı, `tests/turkey.rs` Unicode ve ASCII ayrımını sınar. Değişikliğin bozabileceği davranış için anlamlı bir regresyon testi ekle; uygulamanın satırlarını tekrar eden test yazma.
 
-Kaynak/hedef başlatma, snapshot silme veya gerçek depolama aygıtı test düzeneğinin parçası olamaz. Aktarım hızındaki yapay gecikme testinin sonucunu gerçek ESXi/PVE hız garantisi olarak sunma. Kütüphane/paket beniokularını iki dilde tut.
+Başlatma, kilit açma, snapshot ve VM silme komutlarını yalnız sahte yürütücüyle sına. Gerçek depolama aygıtını test düzeneğine alma. Aktarım hızındaki yapay gecikme testinin sonucunu gerçek ESXi/PVE hız garantisi olarak sunma. Kütüphane/paket beniokularını iki dilde tut.

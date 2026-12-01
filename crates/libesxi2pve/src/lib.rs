@@ -10,12 +10,14 @@ pub mod json;
 pub mod migration;
 pub mod presentation;
 pub mod process;
+mod progress;
+mod san;
 pub mod sha256;
 pub mod transfer;
 mod transport;
 pub mod vmware;
 
-pub use config::{Config, DeltaEngine, HealthCheck, Method};
+pub use config::{Config, DeltaEngine, HealthCheck, Method, SourceBackend};
 pub use i18n::Language;
 pub use migration::{Migration, Report};
 pub use process::{CommandExecutor, CommandOutput, CommandSpec, ProcessExecutor};

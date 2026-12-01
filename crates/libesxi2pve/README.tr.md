@@ -26,7 +26,7 @@ Yardım, hatalar, onaylar, açıklayıcı günlük ve kurtarma metni çevrilir. 
 
 ```toml
 [dependencies]
-libesxi2pve = "0.1.4"
+libesxi2pve = "0.2.0"
 ```
 
 ```rust,no_run
@@ -66,6 +66,8 @@ let report = migration.run()?;
 
 Bu ikinci parça uygulamaya özgü `my_service_is_ready` işlevini gösteren şematik örnektir. CLI'nin hazır denetimi Rust `TcpStream::connect_timeout` kullanır; açık TCP portu, veritabanının veya uygulamanın doğru çalıştığı anlamına gelmez.
 
+`Migration::run`, iş sonunda aldığı kaynak kilidini bırakır ve işin snapshotlarını birleştirir. Aktarım başarısızsa yalnız iş kimliği eşleşen hedef VM'yi siler. Temizlik hatalarını `RECOVERY.txt` ve olay günlüğüne işler. Yalnız temizlik başarısızsa `transfer_verified=true` olan hedef korunur.
+
 ## Modüller
 
 | Modül | İş |
@@ -74,6 +76,7 @@ Bu ikinci parça uygulamaya özgü `my_service_is_ready` işlevini gösteren şe
 | `config` | Yöntemler ve seçenek doğrulaması |
 | `migration` | Dört aktarım akışı, kaynak/VMID kilitleri, kurtarma durumu |
 | `transport` | SSHFS yerel seçenekleri ve FUSE kaçışları |
+| `san` | Salt okunur dm-multipath, VMware LVM, VMFS5/VMFS6 ve yerel NBD dosya erişimi |
 | `process` | Argüman dizileriyle komut yürütme, kalıcı stdout/stderr, zaman aşımı |
 | `vmware` | VMX/VMDK ayrıştırma, CID zinciri, PVE/ESXi metaverisi |
 | `transfer` | Eşzamansız NBD boru hattı, dengeli G/Ç, fsync, doğrudan geri okuma ve kontrollü tekrar |
@@ -99,6 +102,8 @@ Sınamalar `sshfs`, `qemu-img`, `qemu-nbd`, `qemu-io`, `sha256sum` ve Debian'ın
 Türkiye sınamaları, `i/İ` ve `ı/I` karakterlerini, birleşik Unicode yazımlarını, JSON/VMX/dosya yollarını ve ASCII protokol kimliklerini kapsar. CLI sınamaları `C`, `en_US.UTF-8` ve `tr_TR.UTF-8` altında çocuk süreçlerle çalışır; süreç genelinin ortam değişkenleri değiştirilmez. SSHFS ayrıştırıcısını çalıştıran iki sınama, gerçek bağlantı kurmasa da FUSE aygıtına erişim gerektirebilir.
 
 ## Fark aktarım ayarları
+
+`Config.source_backend` varsayılan olarak `SourceBackend::Sshfs` kullanır. `SourceBackend::San` ile `Config.san_luns` alanına gerekli dm-multipath WWID'lerini verin ve `Method::SnapshotIterative` ile `DeltaEngine::Qemu` seçin. SAN çalıştırmaları eşleşen PVE kaynak aygıtlarının erişim bayraklarını geçici olarak salt okunur yapar ve normal çıkışta ilk değerleri geri yükler. [SAN kaynağı ve kapsamı](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.tr.md#san-kaynağı).
 
 `Config.transfer` alanı `TransferOptions` taşır. `max_depth` 1..64 (varsayılan 16), `memory_bytes` 16..1024 MiB (varsayılan 128 MiB), `verification` varsayılan `Verification::Direct` ve `read_timeout` varsayılan 120 saniyedir. `transfer::copy` donmuş kaynağın ayrık bölgelerini uygular ve `TransferReport` döndürür; `disk::logical_copy` varsayılan ayarlarla uyumluluk girişidir. Çağıran taraf kaynak neslini ve tek yazıcı sahipliğini sağlamalıdır.
 
