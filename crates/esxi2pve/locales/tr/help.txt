@@ -4,13 +4,16 @@ Kullanım:
   esxi2pve plan    --method YÖNTEM --esxi HOST --esxi-vmid ID --vmid ID --storage AD
   esxi2pve migrate --method YÖNTEM --esxi HOST --esxi-vmid ID --vmid ID --storage AD
   esxi2pve status /var/lib/esxi2pve/İŞ_KİMLİĞİ
+  source <(esxi2pve completion bash)
 
 Yöntem: offline | live-clone | snapshot-iterative | live-mirror
 (snapshot-delta, snapshot-iterative için takma addır.)
 
 plan: VM'leri sorgular ve seçilen salt okunur kaynak erişimini denetler.
-migrate: aktarımı uygular. Başlangıç ve geçiş onayı sorar; --yes ile kabul edilir.
-İş sonunda alınan snapshotlar birleştirilir ve kaynak kilidi bırakılır.
+migrate: aktarımı uygular. Başlangıç ve geçiş onaylarının her biri için en fazla
+üç deneme hakkı verir. --yes iki onayı da kabul eder.
+İş sonunda kaynak kilidi bırakılır. Bu işin ESXi snapshotları --remove-snapshots
+verilmedikçe yerinde bırakılır ve kaydedilir.
 Başarısız aktarımda bu işin hedef VM'si, hedefteki yeni yazmalarla birlikte silinir.
 Disk göstergesi aktarılan miktarı, toplamı ve ortalama hızı gösterir.
 
@@ -34,16 +37,20 @@ Disk göstergesi aktarılan miktarı, toplamı ve ortalama hızı gösterir.
   --command-timeout SN      Harici komut başına zaman sınırı (86400)
   --io-max-depth N          Uyarlanabilir kaynak okuma derinliği sınırı, 1..64 (16)
   --io-memory-mib N         Veri tamponu bütçesi, MiB, 16..1024 (128)
+  --source-readers N        Aynı donmuş kaynak için paralel okuma yolu sayısı, 1..16 (4)
   --verify-read direct|buffered  Fark geri okuma yöntemi (direct); buffered uyarır
   --iterations SAYI         Snapshot ön tur sınırı (6); 0: ana kopya + son fark
   --delta-engine qemu|clone qemu: mantıksal fark; clone: tam klon ve hash taraması
   --convergence-mib SAYI    Snapshot turu yakınsama eşiği (64)
+  --final-compare           Son farktan sonra, başlatmadan önce tüm diski karşılaştır;
+                            yalnız uyuşmayan bölgeleri doğrulayarak onar (snapshot-iterative, qemu)
   --mirror-mib SAYI         Aynalama üst sınırı MiB/s (64)
   --max-read-latency-ms N   Uzak 4KiB okuma p95 üst sınırı ms (25)
   --min-read-mib SAYI       Uzak ardışık okuma alt sınırı MiB/s (20)
   --log-root DİZİN          /var/log/esxi2pve
   --state-root DİZİN        /var/lib/esxi2pve
   --run-root DİZİN          /run/esxi2pve; kısa yerel yol kullanın
+  --remove-snapshots        İş sonunda bu işin ESXi snapshotlarını birleştirip sil
   --verbose                 Tam komut ayrıntılarını ve her ilerleme kaydını göster
   --json                    Sonuç/durum çıktısını JSON yaz (yönlendirmede otomatik)
   --help                    Yardım

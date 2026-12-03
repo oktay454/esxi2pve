@@ -11,7 +11,7 @@ Frozen source + validated descriptor/CID chain
     ↓
 Split nonoverlapping logical ranges into chunks of at most 4 MiB
     ↓
-Multiple asynchronous reads on one NBD connection
+Asynchronous reads over parallel NBD readers of the same frozen chain
     ↓
 Data queue bounded by a shared memory budget
     ↓
@@ -28,7 +28,7 @@ fsync → target readback → SHA-256 comparison
 Entire plan durably verified, no pending work → complete
 ```
 
-The source event loop multiplexes nonblocking requests and replies over one NBD connection. Request handles map out-of-order replies to their correct offsets. A separate writer thread hashes source data and performs positional writes. A separate persistence worker handles syncing, readback and the verification journal. No additional async runtime is required.
+The source event loop multiplexes nonblocking requests and replies over one or more NBD connections. Each connection belongs to a separate `qemu-nbd` process that exports the same read-only frozen chain; QEMU serializes VMDK reads inside one process, so parallel reads need separate processes. A new chunk goes to the reader with the fewest outstanding requests. Request handles map out-of-order replies to their correct offsets on each connection. A separate writer thread hashes source data and performs positional writes. A separate persistence worker handles syncing, readback and the verification journal. No additional async runtime is required.
 
 These stages overlap across different groups. While a previous group is being verified, subsequent reads and writes to disjoint offsets can progress. Each range has one owner within a round. Disks and snapshot rounds complete in dependency order; different source generations are never concurrently applied to the same target offsets. Zero regions from the QEMU map are included in the plan.
 
@@ -37,8 +37,9 @@ These stages overlap across different groups. While a previous group is being ve
 | Setting | Default |
 |---|---:|
 | Source read chunk | At most 4 MiB |
-| Initial outstanding reads | 2; 1 if the configured maximum is 1 |
-| Maximum read depth | 16; `--io-max-depth` accepts 1..64 |
+| Parallel source readers | 4; `--source-readers` accepts 1..16 |
+| Initial outstanding reads | Reader count, at least 2; capped by the maximum |
+| Maximum read depth (all readers) | 16; `--io-max-depth` accepts 1..64 |
 | Data buffer budget | 128 MiB; `--io-memory-mib` accepts 16..1024 MiB |
 | Persistence group | At most 64 MiB or 4096 chunks |
 | Concurrent persistence per target | 1 |
@@ -49,7 +50,7 @@ The writer also submits a partial group after 100 ms without another chunk. All 
 
 The memory budget bounds outstanding source reads, replies and queued write payloads, and reserves space for readback and a retry within the same budget. Group metadata is separately bounded by chunk count. This option does not cap total process memory or the kernel page cache.
 
-The balanced controller uses one-second windows of target write/readback latency, `fsync` duration, queue buildup and, when available, device queue and Linux I/O pressure (PSI). Two consecutive busy windows halve the new-read depth and introduce a 5–100 ms submission delay. After three suitable stable windows it first reduces that delay, then tries increasing depth by one. A depth trial that does not improve throughput by at least 5% is reverted. Active requests are allowed to finish; reductions restrict new submissions.
+The balanced controller uses one-second windows of target write/readback latency, `fsync` duration, target device queue and Linux I/O pressure (PSI). A window is busy when the target write/readback p95 exceeds 100 ms, a group `fsync` p95 exceeds 1 s or the device queue exceeds 32. PSI covers the whole node, including this tool's own source and readback waits, so it marks a window busy only when target latency above 25 ms or a device queue above 8 corroborates it. Two consecutive busy windows halve the new-read depth and introduce a submission delay of 5–100 ms per 4 MiB; smaller chunks wait proportionally less. Writer backlog is already bounded by the memory budget; it blocks depth increases but does not throttle reads. After three suitable stable windows the controller first reduces that delay, then tries increasing depth by one. A depth trial that does not improve throughput by at least 5% is reverted. Active requests are allowed to finish; reductions restrict new submissions.
 
 Local device statistics and PSI cannot reveal all workloads from other nodes sharing a SAN/storage system. Unavailable measurements are JSON `null`. This mechanism responds conservatively to observed pressure; it cannot guarantee zero latency impact on other VMs.
 
@@ -67,6 +68,12 @@ Device read/write errors, source-chain errors, full disks, permission errors and
 
 Errors stop new submissions. The function joins all local writer and verification workers before returning, leaving no unowned background target writes. Kernel-blocked I/O can delay that return. A timeout does not imply cancellation of underlying work. Job cleanup begins after a transfer-engine error, with diagnostic records retained.
 
+## Final comparison
+
+Chunk verification covers only the planned ranges. With `--final-compare` (snapshot-iterative, `--delta-engine qemu`), after the final delta and before the target is attached or started, every disk is compared byte by byte with the frozen final chain while the source is off. Each source reader gets one worker and one NBD connection; target reads use the same readback mode as the transfer. Any read error stops the comparison; incomplete coverage is never reported as a match.
+
+Mismatched 4 MiB blocks are merged and written to `final-compare-N.json`. If they total at most 1% of the disk or 64 MiB, whichever is larger, they are rewritten through the transfer engine above (hash, `fsync`, readback, `final-repair-N.verified.jsonl`) and compared again. A larger mismatch or a second mismatch stops the operation without starting the target. Repairs are logged as warnings, recorded as `final-compare-repaired` resources and reported as `final_compare_repaired_bytes` in `state.json`. A repair means chunk verification missed a difference; investigate the source and storage. Chain fingerprints are checked before and after the comparison.
+
 ## Machine-readable records
 
 Verification files such as `final-ranges-0.verified.jsonl` contain:
@@ -77,7 +84,7 @@ Verification files such as `final-ranges-0.verified.jsonl` contain:
 
 Sidecars use names such as `final-ranges-0.verified.metrics.jsonl` and `final-ranges-0.verified.retries.jsonl`. Metrics include planned/verified bytes, read requests, peak outstanding requests/buffer usage, depth, retries and stage durations. One-second records also contain local pressure, submission delay and received source bytes. Duration fields ending in `_us` are accumulated microseconds; overlapping reads mean these totals do not equal wall time. `elapsed_ms` is wall time.
 
-These records do not implement automatic resume. Existing source snapshot chains are rejected at job start. The job's snapshots are consolidated on ESXi during cleanup. No independent final full-disk hash scan runs automatically. Starting the target and confirming application health are separate checks.
+These records do not implement automatic resume. Existing source snapshot chains are rejected at job start. The job's snapshots are left on ESXi and recorded by default; `--remove-snapshots` consolidates them during cleanup. No independent final full-disk hash scan runs automatically. Starting the target and confirming application health are separate checks.
 
 ## SAN source
 

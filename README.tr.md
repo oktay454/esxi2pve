@@ -21,7 +21,7 @@ ESXI2PVE_LANG=en esxi2pve --help
 LANG=tr_TR.UTF-8 esxi2pve --help
 ```
 
-Son örnekte daha yüksek öncelikli değişkenler ayarlıysa onlar geçerlidir. Etkileşimli onay Türkçe için `EVET`, İngilizce için `YES` ister; `--yes` her iki dilde aynı çalışır. Yardım, uygulama hataları, açıklayıcı günlükler ve `RECOVERY.txt` seçilen dilde yazılır. Komutlar, seçenekler, JSON alan adları, aşama kimlikleri ve dosya adları değişmez. `state.json` ve olay günlüklerinde `language` alanı `tr`/`en` değerini kaydeder. Mevcut kayıtlar sonradan başka dile çevrilmez. SSH/QEMU/PVE ve işletim sistemi kaynaklı ham çıktı/hatalar değiştirilmez.
+Son örnekte daha yüksek öncelikli değişkenler ayarlıysa onlar geçerlidir. Etkileşimli onay Türkçe için `EVET`, İngilizce için `YES` ister. Her onayda ilk giriş dahil üç deneme hakkı vardır. `--yes` her iki dilde de iki onayı kabul eder. Yardım, uygulama hataları, açıklayıcı günlükler ve `RECOVERY.txt` seçilen dilde yazılır. Komutlar, seçenekler, JSON alan adları, aşama kimlikleri ve dosya adları değişmez. `state.json` ve olay günlüklerinde `language` alanı `tr`/`en` değerini kaydeder. Mevcut kayıtlar sonradan başka dile çevrilmez. SSH/QEMU/PVE ve işletim sistemi kaynaklı ham çıktı/hatalar değiştirilmez.
 
 ## Kaynaktan derleme
 
@@ -48,6 +48,15 @@ amd64 (`x86_64-unknown-linux-gnu`) için `.cargo/config.toml`, `-C target-featur
 Cargo komutunu depo kökünde çalıştırın; böylece `.cargo/config.toml` okunur. Başka bir dizinden `--manifest-path` kullanırsanız depo yapılandırmasını `--config` ile de belirtin. Sabit bağlamayı `file` ve `readelf` ile denetleyebilirsiniz: ikili `static-pie linked` göstermeli; dinamik yükleyici (`INTERP`) ve paylaşımlı kütüphane bağımlılığı (`NEEDED`) içermemelidir.
 
 Oluşan `esxi2pve` ikilisini hedef PVE düğümüne taşıyın. Rust çalışma zamanı veya ayrı Rust kütüphane dosyası gerekmez. Harici SSH/QEMU/PVE araçları hedefte bulunmalıdır. İki paket kökteki kilit dosyasını, derleme yapılandırmasını ve sürüm profilini paylaşır. Varsayılan paket CLI'dir; ikisi için `--workspace`, yalnızca kütüphane için `-p libesxi2pve` kullanın.
+
+Bash tamamlayıcısı geçerli kabuğa yüklenebilir veya Debian `bash-completion` paketiyle sistem geneline kurulabilir:
+
+```console
+source <(esxi2pve completion bash)
+esxi2pve completion bash > /etc/bash_completion.d/esxi2pve
+```
+
+Sabit değerler, seçenekler ve dizinler tamamlanır. PVE üzerinde `--storage`, `--bridge` ve `--san-lun` önerileri `pvesm status`, Linux köprüleri ve dm-multipath WWID'lerinden alınır.
 
 ## Gereksinimler
 
@@ -85,14 +94,16 @@ Akış:
 1. Hedef VMID yerel kilidi alınır, kaynak incelenir ve seçilen salt okunur kaynak erişimi doğrulanır. Uygulama onayından sonra kaynak kilidi alınır ve kaynak donanımı yeniden okunur.
 2. Hedef VM kapalı ve `migrate` kilitli oluşturulur; yeni ham (raw) diskler ayrılır.
 3. `vim-cmd vmsvc/snapshot.create VMID AD AÇIKLAMA 0 1` ile belleksiz, konuk dosya sistemi dondurma (quiesce) istenen snapshot alınır. Her diskin yeni descriptor'a geçtiği ve snapshot kimliği doğrulanır.
-4. Donmuş ana disk `vmkfstools -i ... -d thin` ile klonlanır. `qemu-img convert -n` ile hedefe aktarılır; `qemu-img compare` ve yerel SHA-256 kayıtları alınır. Doğrulanmış geçici klon kaldırılır. Kaynak VM bu sırada çalışır.
+4. Donmuş ana disk `vmkfstools -i ... -d thin` ile klonlanır. `qemu-img convert -n` ile hedefe aktarılır; tam `qemu-img compare` yapılır. Yerel SHA-256 blok özetleri yalnız klon fark motoru taban olarak kullanacaksa (`live-clone` veya `--delta-engine clone`) alınır. Doğrulanmış geçici klon kaldırılır. Kaynak VM bu sırada çalışır.
 5. Geçiş onayından sonra `vim-cmd vmsvc/power.shutdown VMID` ile düzenli kapanış istenir. Güç durumu sorgulanır. Zorla kapatma/reset yoktur.
 6. Son snapshot descriptor'ının parent/CID zinciri doğrulanır. `qemu-img map` ile yalnızca üst katmanın veri veya sıfır içeren mantıksal bölgeleri seçilir.
-7. `qemu-nbd --read-only` çözümlediği zinciri sunar. Rust NBD istemcisi bu mantıksal bölgeleri eşzamansız okuyup hedefte aynı mantıksal konumlara yazar. En fazla 64MiB gruplarda `fsync` ve SHA-256 ile geri okuma denetimi yapılır. Ayrı doğrulama günlüğü diske eşitlenir.
+7. Çözümlenen zinciri birden fazla bağımsız `qemu-nbd --read-only` süreci sunar (`--source-readers`, varsayılan 4). QEMU bir süreç içindeki VMDK okumalarını sıraya koyduğu için paralel okuma ayrı süreçler gerektirir. Rust NBD istemcisi mantıksal bölgeleri bu süreçlere dağıtır; her parçanın tek okuyucusu ve tek yazma sahibi vardır. Bölgeleri eşzamansız okuyup hedefte aynı mantıksal konumlara yazar. En fazla 64MiB gruplarda `fsync` ve SHA-256 ile geri okuma denetimi yapılır. Ayrı doğrulama günlüğü diske eşitlenir.
 8. Diskler bağlanır; kaynak kapalı olduğu yeniden doğrulanır. `--start` varsa hedef açılır ve hizmet denetlenir.
-9. Kaynak disk okumaları kapatılır. Bu işin anlık görüntüleri (snapshot) ESXi üzerinde birleştirilerek silinir ve kaynak kilidi bırakılır.
+9. Kaynak disk okumaları kapatılır ve kaynak kilidi bırakılır. Bu işin anlık görüntüleri (snapshot) varsayılan olarak ESXi'de bırakılır; `--remove-snapshots` verilirse birleştirilerek silinir.
 
-Son fark aşamasında bütün disk taranmaz. Veri tutarlılığı, ilk tam karşılaştırma + sıralı parent/CID zinciri + uygulanmış farkların geri okunmasına dayanır; son aşamada bağımsız tam disk karşılaştırması yapılmış sayılmaz. Uygulamanın düzenli kapanışının doğruluğu da gereklidir.
+Varsayılan olarak son fark aşamasında bütün disk taranmaz. Veri tutarlılığı, ilk tam karşılaştırma + sıralı parent/CID zinciri + uygulanmış farkların geri okunmasına dayanır. Parça doğrulaması yalnız planlanan bölgeleri kapsar; fark haritasında eksik kalan bir bölge fark edilmez. Uygulamanın düzenli kapanışının doğruluğu da gereklidir.
+
+`--final-compare` (snapshot-iterative ve `--delta-engine qemu`) son farktan sonra, kaynak kapalıyken ve hedef bağlanıp başlatılmadan önce bağımsız tam disk karşılaştırması ekler. Donmuş son zincir ve hedef paralel okunup bayt bayt karşılaştırılır. Uyuşmayan 4 MiB bloklar `final-compare-N.json` dosyasına yazılır, aynı doğrulamalı aktarım motoruyla yeniden yazılır (`final-repair-N.verified.jsonl`) ve yeniden karşılaştırılır. Onarım, diskin %1'i ile 64 MiB'tan büyük olanıyla sınırlıdır; daha büyük uyuşmazlık veya ikinci uyuşmazlık işlemi durdurur. Parça doğrulamasının bir farkı kaçırdığını gösterdiği için her onarım uyarı olarak ve `state.json` içinde `final_compare_repaired_bytes` alanıyla bildirilir. Karşılaştırma bütün diski kesinti sırasında okur.
 
 `--iterations 0` ön fark turunu kapatır. Varsayılan 6 tur, kaynak çalışırken ek snapshotlar alıp donmuş önceki katmanı sırasıyla uygular; tur farkı varsayılan 64MiB eşiğinin altına inince son geçişe gider. Yakınsama sağlanmazsa son fark büyük olabilir.
 
@@ -120,9 +131,9 @@ Eşleşmeleri planın terminal çıktısında ve `resources.jsonl` içindeki `sa
 
 ## Fark aktarım motoru
 
-Kaynak okuma, hedef yazma ve kalıcı doğrulama sınırlı bir boru hattında (pipeline) örtüşür. Dengeli G/Ç denetleyicisi gözlenen gecikme ve baskıya göre bekleyen kaynak isteklerini artırıp azaltır. Varsayılan okuma parçası en fazla 4 MiB, başlangıç derinliği 2, üst sınır 16 ve veri tamponu bütçesi 128 MiB'dir.
+Kaynak okuma, hedef yazma ve kalıcı doğrulama sınırlı bir boru hattında (pipeline) örtüşür. Dengeli G/Ç denetleyicisi gözlenen hedef gecikmesi ve baskıya göre bekleyen kaynak isteklerini artırıp azaltır. Varsayılan okuma parçası en fazla 4 MiB, paralel kaynak okuyucu sayısı 4, başlangıç derinliği okuyucu sayısı kadar, üst sınır 16 ve veri tamponu bütçesi 128 MiB'dir.
 
-`--io-max-depth 8 --io-memory-mib 64` gibi açık sınırlar verilebilir. Kalıcılaştırmadan sonra geri okuma varsayılan olarak `O_DIRECT` kullanır; destek aktarım öncesinde sınanır. `--verify-read buffered` açık seçimi sayfa önbelleğinden doğrulamaya izin verir ve uyarı yazar. Özet uyuşmazlığında yalnızca ilgili parça bir kez yeniden aktarılır; kaynak yeniden okuması ilk özetle aynı olmalıdır. İkinci uyuşmazlık, aygıt veya eşitleme hatası işlemi durdurur.
+`--source-readers 8 --io-max-depth 8 --io-memory-mib 64` gibi açık sınırlar verilebilir. Kalıcılaştırmadan sonra geri okuma varsayılan olarak `O_DIRECT` kullanır; destek aktarım öncesinde sınanır. `--verify-read buffered` açık seçimi sayfa önbelleğinden doğrulamaya izin verir ve uyarı yazar. Özet uyuşmazlığında yalnızca ilgili parça bir kez yeniden aktarılır; kaynak yeniden okuması ilk özetle aynı olmalıdır. İkinci uyuşmazlık, aygıt veya eşitleme hatası işlemi durdurur.
 
 Akış, denetim sınırları, hata davranışı ve ölçüm dosyaları: [Aktarım motoru](docs/architecture.tr.md).
 
@@ -180,6 +191,8 @@ Snapshot öncesi datastore başına 16GiB rezerv, her klondan önce tam sanal di
   commands/000001.result.json çıkış kodu ve zaman aşımı
   target-0.sha256.pending     hash taraması sürerken blok ilerlemesi
   final-ranges-0.verified.jsonl fsync sonrası doğrulanan fark blokları
+  final-compare-0.json        --final-compare uyuşmayan bölgeleri
+  final-repair-0.verified.jsonl onarılan bölgelerin doğrulama kayıtları
 ```
 
 Olay zamanları Unix zamanı (epoch) olarak kaydedilir. `source_connection`, `source_inspection`, `source_mount`, `source_lock` ve `target_creation` ayrı aşamalardır. Başarısız komutun stderr sonundaki en çok 8 satır / 8KiB bölüm hata mesajına eklenir; tam dosya korunur. `RECOVERY.txt` oluşturma, başlatma, kapatma ve bağlama girişimlerinin gerçek durumunu gösterir; Live Mirror bağımlılık uyarısı yalnızca o yöntem başlatılmış ve henüz bağımsızlık doğrulanmamışsa yazılır. Dosyalar 0600, yeni özel dizinler 0700 izinleriyle oluşturulur. SSH parola istemi özel olarak günlüğe yönlendirilmez. Hedef oluşturma girişiminden önce `target_create_attempted`, başlatılmadan önce `target_start_attempted` kalıcı yazılır; süreç kesilse bile kurtarma kaydı önceki kopyaya körlemesine dönülmemesini söyler.
@@ -190,9 +203,9 @@ esxi2pve status /var/lib/esxi2pve/İŞ
 
 Bu komut kalıcı `state.json` dosyasını okur; canlı VM veya işin hâlâ çalıştığını sorgulamaz. Uzun QEMU işlemlerinde ilgili `.stderr`, yerel taramada `.sha256.pending` ve olay günlüğü büyür. Fark aktarımının doğrulama dosyası her grupta diske eşitlenir. Günlük rotasyonu/otomatik saklama süresi uygulanmaz; dosyaları yalnızca işlem tamamlandıktan sonra arşivleyin.
 
-Aktarım başarılı veya başarısız bittiğinde uygulama, kendi snapshotlarını kimlikleriyle `vim-cmd vmsvc/snapshot.remove` kullanarak en yeniden en eskiye birleştirir ve aldığı `.esxi2pve.lock` kilidini bırakır. ESXi görevlerinin bitmesini ve snapshotların listeden kalkmasını denetler. Kaynak VM yerinde kalır. Yarım kaynak klonları `resources.jsonl` envanterinde görülebilir.
+Aktarım başarılı veya başarısız bittiğinde uygulama aldığı `.esxi2pve.lock` kilidini bırakır. Varsayılan olarak kendi snapshotlarını ESXi'de bırakır; adlarını ve kimliklerini `resources.jsonl` içine `snapshot-kept` olarak yazar ve `RECOVERY.txt` içinde belirtir. Aynı kaynak için yeni bir snapshot işi başlatmadan önce bunları ESXi üzerinde birleştirin; yeni iş mevcut snapshot zincirini reddeder. `--remove-snapshots` verilirse kendi snapshotlarını kimlikleriyle `vim-cmd vmsvc/snapshot.remove` kullanarak en yeniden en eskiye birleştirir, ESXi görevlerinin bitmesini bekler ve snapshotların listeden kalktığını denetler. Kaynak VM yerinde kalır. Yarım kaynak klonları `resources.jsonl` envanterinde görülebilir.
 
-Aktarım başarısızsa uygulama PVE hedefinin açıklamasındaki iş kimliğini doğrular, kendi `migrate` kilidini `qm unlock` ile kaldırır, çalışan hedefi durdurur ve `qm destroy` ile siler. Hedef açıldıysa PVE'de oluşan yeni yazmalar da silinir. Bağlanmamış disklerden yalnız bu işin tahsis ettiği doğrulanmış birimler temizlenir. Temizlik hataları diğer bağımsız adımları durdurmaz. Aktarım doğrulandıktan sonraki temizlik hatasında hedef korunur. `state.json` içindeki `transfer_verified`, `target_destroyed`, `snapshots_cleaned` ve `cleanup_errors` sonucu gösterir.
+Aktarım başarısızsa uygulama PVE hedefinin açıklamasındaki iş kimliğini doğrular, kendi `migrate` kilidini `qm unlock` ile kaldırır, çalışan hedefi durdurur ve `qm destroy` ile siler. Hedef açıldıysa PVE'de oluşan yeni yazmalar da silinir. Bağlanmamış disklerden yalnız bu işin tahsis ettiği doğrulanmış birimler temizlenir. Temizlik hataları diğer bağımsız adımları durdurmaz. Aktarım doğrulandıktan sonraki temizlik hatasında hedef korunur. `state.json` içindeki `transfer_verified`, `target_destroyed`, `remove_snapshots`, `snapshots_cleaned` ve `cleanup_errors` sonucu gösterir.
 
 Kaynak kilidi işbirliğine dayalıdır. Aktarım boyunca başka snapshot/disk/donanım işlemi yapmayın. Süreç SIGTERM/SIGKILL veya elektrik kesintisiyle durursa `RECOVERY.txt` ve komut kayıtlarından temizlik durumunu denetleyin. Otomatik kaynak yeniden başlatma veya kaldığı yerden sürdürme (resume) yoktur.
 

@@ -4,13 +4,16 @@ Usage:
   esxi2pve plan    --method METHOD --esxi HOST --esxi-vmid ID --vmid ID --storage NAME
   esxi2pve migrate --method METHOD --esxi HOST --esxi-vmid ID --vmid ID --storage NAME
   esxi2pve status /var/lib/esxi2pve/JOB_ID
+  source <(esxi2pve completion bash)
 
 Methods: offline | live-clone | snapshot-iterative | live-mirror
 (snapshot-delta is an alias for snapshot-iterative.)
 
 plan: query VMs and validate the selected read-only source access.
-migrate: perform migration. Prompts at startup and cutover; --yes accepts both.
-At job end, the application consolidates its snapshots and releases its source lock.
+migrate: perform migration. Prompts at startup and cutover, with up to three
+attempts per prompt. --yes accepts both.
+At job end, the application releases its source lock. Its own ESXi snapshots
+are left in place and recorded unless --remove-snapshots is given.
 A failed transfer deletes the target created by the job, including new writes on it.
 Disk progress shows the amount copied, total and average throughput.
 
@@ -34,16 +37,20 @@ Disk progress shows the amount copied, total and average throughput.
   --command-timeout SEC     Timeout per external command (86400)
   --io-max-depth N          Adaptive source read depth ceiling, 1..64 (16)
   --io-memory-mib N         Data buffer budget in MiB, 16..1024 (128)
+  --source-readers N        Parallel read paths for the same frozen source, 1..16 (4)
   --verify-read direct|buffered  Delta readback mode (direct); buffered warns
   --iterations COUNT        Snapshot precopy iterations (6); 0: base + final delta
   --delta-engine qemu|clone qemu: logical deltas; clone: full clone and hash scan
   --convergence-mib COUNT   Snapshot iteration convergence threshold (64)
+  --final-compare           After the final delta and before start, compare the whole disk;
+                            repair only mismatched regions with verification (snapshot-iterative, qemu)
   --mirror-mib COUNT        Mirror bandwidth limit in MiB/s (64)
   --max-read-latency-ms N   Remote random 4KiB read p95 limit in ms (25)
   --min-read-mib COUNT       Remote sequential read minimum in MiB/s (20)
   --log-root DIRECTORY      /var/log/esxi2pve
   --state-root DIRECTORY    /var/lib/esxi2pve
   --run-root DIRECTORY      /run/esxi2pve; use a short local path
+  --remove-snapshots        At job end, consolidate and delete this job's ESXi snapshots
   --verbose                 Show full command details and every progress record
   --json                    Write the final/status result as JSON (automatic when redirected)
   --help                    Show this help

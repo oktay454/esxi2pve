@@ -12,7 +12,7 @@ use crate::{
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	fs::{self, File, OpenOptions},
-	io::{self, IsTerminal, Write},
+	io::{self, BufRead, IsTerminal, Write},
 	net::TcpStream,
 	os::unix::fs::OpenOptionsExt,
 	path::{Path, PathBuf},
@@ -130,6 +130,8 @@ struct Engine<E: CommandExecutor> {
 	start_attempted: bool,
 	snapshots: Vec<(String, Option<u32>)>,
 	snapshots_cleaned: bool,
+	/// Son karşılaştırmada onarılan bayt; karşılaştırma yapılmadıysa `None`.
+	final_repaired: Option<u64>,
 	source_lock: String,
 	source_lock_held: bool,
 	source_lock_release_attempted: bool,
@@ -203,6 +205,7 @@ impl<E: CommandExecutor> Engine<E> {
 			start_attempted: false,
 			snapshots: Vec::new(),
 			snapshots_cleaned: false,
+			final_repaired: None,
 			source_lock: String::new(),
 			source_lock_held: false,
 			source_lock_release_attempted: false,
@@ -246,6 +249,11 @@ impl<E: CommandExecutor> Engine<E> {
 			("target_destroyed", Value::Bool(self.target_destroyed)),
 			("transfer_verified", Value::Bool(self.transfer_verified)),
 			("snapshots_cleaned", Value::Bool(self.snapshots_cleaned)),
+			("remove_snapshots", Value::Bool(self.cfg.remove_snapshots)),
+			(
+				"final_compare_repaired_bytes",
+				self.final_repaired.map(json::number).unwrap_or(Value::Null),
+			),
 			(
 				"cleanup_errors",
 				Value::Array(self.cleanup_errors.iter().map(json::text).collect()),
@@ -327,11 +335,13 @@ impl<E: CommandExecutor> Engine<E> {
 				yes_no(self.source_lock_release_attempted)
 			));
 		}
-		if !self.snapshots.is_empty() {
+		if !self.snapshots.is_empty() && self.cfg.remove_snapshots {
 			note.push_str(&tr!(
 				"Bu işin snapshot temizliği doğrulandı: {}\n",
 				yes_no(self.snapshots_cleaned)
 			));
+		} else if !self.snapshots.is_empty() {
+			note.push_str(&tr!("Bu işin snapshotları ESXi'de bırakıldı (--remove-snapshots verilmedi). Adları ve kimlikleri resources.jsonl içindeki snapshot kayıtlarındadır. Aynı kaynak için yeni bir snapshot işi başlamadan önce ESXi üzerinde birleştirilmelidir.\n"));
 		}
 		for error in &self.cleanup_errors {
 			note.push_str(&tr!("Temizlik hatası: {error}\n", error = error));
@@ -353,11 +363,7 @@ impl<E: CommandExecutor> Engine<E> {
 			io::stdin().is_terminal(),
 			tr!("Onay için terminal gerekli; otomasyonda --yes seçin"),
 		)?;
-		eprint!("{}", tr!("{message} [EVET yazın]: ", message = message));
-		io::stderr().flush()?;
-		let mut s = String::new();
-		io::stdin().read_line(&mut s)?;
-		ensure(s.trim() == tr!("EVET"), tr!("Operatör iptal etti"))
+		prompt_confirmation(message, io::stdin().lock(), io::stderr())
 	}
 	fn preflight(&mut self) -> Result<()> {
 		let status = fs::read_to_string("/proc/self/status")?;
@@ -1449,9 +1455,20 @@ impl<E: CommandExecutor> Engine<E> {
 			ensure(d.size == self.sizes[i], tr!("Kaynak kapasitesi değişti"))?;
 			self.copy_full_image(i, &local.to_string_lossy(), None)?;
 		}
-		self.hash_target(i)?;
+		// Tam kopya `qemu-img compare` ile doğrulanır. Blok özetleri yalnız klon
+		// fark motorunun karşılaştırma tabanıdır; QEMU fark motoru okumaz.
+		if self.replays_clones() {
+			self.hash_target(i)?;
+		}
 		self.journal
 			.resource("full-copy-verified", &[&i.to_string(), source])
+	}
+	fn replays_clones(&self) -> bool {
+		match self.cfg.method {
+			Method::LiveClone => true,
+			Method::SnapshotIterative => self.cfg.delta_engine == DeltaEngine::Clone,
+			Method::Offline | Method::LiveMirror => false,
+		}
 	}
 	fn copy_full_image(&mut self, i: usize, source: &str, workdir: Option<&Path>) -> Result<()> {
 		let target = self.targets[i].path.clone();
@@ -1545,6 +1562,39 @@ impl<E: CommandExecutor> Engine<E> {
 		self.journal.run_spec(spec)?;
 		self.register_nbd(socket)
 	}
+	/// Aynı donmuş, salt okunur zincir için bağımsız okuma yolları açar. QEMU
+	/// vmdk sürücüsü bir süreç içinde okumaları sıralar; paralellik ayrı süreçlerle
+	/// sağlanır. Bir başlatma hatasında açılmış olanlar kapatılır.
+	fn start_nbd_pool(
+		&mut self,
+		i: usize,
+		source: &str,
+		label: &str,
+		workdir: Option<&Path>,
+	) -> Result<Vec<usize>> {
+		let mut pool = Vec::with_capacity(self.cfg.transfer.source_readers);
+		for _ in 0..self.cfg.transfer.source_readers {
+			match self.start_nbd_in(i, source, label, workdir) {
+				Ok(n) => pool.push(n),
+				Err(error) => {
+					let _ = self.stop_nbd_pool(&pool);
+					return Err(error);
+				}
+			}
+		}
+		Ok(pool)
+	}
+	/// Her okuyucuyu kapatmayı dener; ilk hatayı döndürür, diğerlerini günlüğe yazar.
+	fn stop_nbd_pool(&mut self, pool: &[usize]) -> Result<()> {
+		let mut first = None;
+		for &n in pool {
+			if let Err(error) = self.stop_nbd(n) {
+				self.journal.log("ERROR", &error.to_string())?;
+				first.get_or_insert(error);
+			}
+		}
+		first.map_or(Ok(()), Err)
+	}
 	fn register_nbd(&mut self, socket: PathBuf) -> Result<usize> {
 		let pid = process::read_text(&socket.with_extension("pid"))?
 			.trim()
@@ -1608,18 +1658,20 @@ impl<E: CommandExecutor> Engine<E> {
 		verified: &Path,
 	) -> Result<()> {
 		let fingerprint = vmware::chain_fingerprint(path, &self.mount)?;
-		let n = self.start_nbd(i, path, label)?;
-		self.copy_ranges(i, n, ranges, verified)?;
+		let pool = self.start_nbd_pool(i, &path.to_string_lossy(), label, None)?;
+		let result = self.copy_ranges(i, &pool, ranges, verified);
+		let stopped = self.stop_nbd_pool(&pool);
+		result?;
+		stopped?;
 		ensure(
 			fingerprint == vmware::chain_fingerprint(path, &self.mount)?,
 			tr!("Aktarım sırasında kaynak descriptor zinciri değişti"),
-		)?;
-		self.stop_nbd(n)
+		)
 	}
 	fn copy_ranges(
 		&mut self,
 		i: usize,
-		n: usize,
+		pool: &[usize],
 		ranges: &[disk::Range],
 		verified: &Path,
 	) -> Result<()> {
@@ -1632,21 +1684,22 @@ impl<E: CommandExecutor> Engine<E> {
 				),
 			)?;
 		}
-		let socket = self.nbds[n].socket.clone();
+		let sockets: Vec<_> = pool.iter().map(|&n| self.nbds[n].socket.clone()).collect();
 		let target = self.targets[i].path.clone();
 		let planned = ranges.iter().map(|range| range.length).sum::<u64>();
 		self.journal.progress(
 			0,
 			planned,
 			&tr!(
-				"Disk {i}: fark aktarımı; toplam {total}",
+				"Disk {i}: fark aktarımı; toplam {total}; kaynak okuma yolu {readers}",
 				i = i,
+				readers = sockets.len(),
 				total = progress::format_bytes(planned as f64)
 			),
 		)?;
 		let mut last_retries = 0;
-		let report = crate::transfer::copy(
-			&socket,
+		let report = crate::transfer::copy_parallel(
+			&sockets,
 			&target,
 			ranges,
 			self.sizes[i],
@@ -1799,12 +1852,9 @@ impl<E: CommandExecutor> Engine<E> {
 			let (ranges, file, bytes) =
 				self.delta_ranges(i, &image.spec, label, Some(&image.directory))?;
 			if !ranges.is_empty() {
-				let n = self.start_nbd_in(i, &image.spec, label, Some(&image.directory))?;
-				let result = self.copy_ranges(i, n, &ranges, &file);
-				let stopped = self.stop_nbd(n);
-				if let Err(e) = &stopped {
-					self.journal.log("ERROR", &e.to_string())?;
-				}
+				let pool = self.start_nbd_pool(i, &image.spec, label, Some(&image.directory))?;
+				let result = self.copy_ranges(i, &pool, &ranges, &file);
+				let stopped = self.stop_nbd_pool(&pool);
 				result?;
 				stopped?;
 			}
@@ -2064,7 +2114,152 @@ impl<E: CommandExecutor> Engine<E> {
 		for (i, path) in self.paths().iter().enumerate() {
 			self.replay(i, path, "final")?;
 		}
+		if self.cfg.final_compare {
+			self.final_compare()?;
+		}
 		self.finish_cold()
+	}
+	/// Kaynak kapalı ve hedef başlatılmamışken son donmuş zinciri hedefle
+	/// karşılaştırır. Uyuşmayan bölgeler aktarım motoruyla (hash, fsync, geri
+	/// okuma, kalıcı kayıt) yeniden yazılır ve ikinci kez karşılaştırılır.
+	fn final_compare(&mut self) -> Result<()> {
+		self.phase("final_compare")?;
+		self.final_repaired = Some(0);
+		for (i, path) in self.paths().iter().enumerate() {
+			if self.san.is_some() {
+				let upstream = self.san_applied[i].parent.clone();
+				let chain = self.san_chain(i, path, upstream.as_deref())?;
+				let fingerprint = chain.fingerprint.clone();
+				ensure(
+					fingerprint == self.san_applied[i].fingerprint,
+					tr!("Son uygulanan SAN VMDK zinciri veya ayırma haritası değişti"),
+				)?;
+				let image = self.expose_san(chain, "compare", i)?;
+				let result = self.compare_disk(i, &image.spec, Some(&image.directory));
+				self.close_san(image, result)?;
+				self.recheck_san_chain(i, path, upstream.as_deref(), &fingerprint)?;
+			} else {
+				let local = self.local(path)?;
+				self.validate(&local)?;
+				let fingerprint = vmware::chain_fingerprint(&local, &self.mount)?;
+				self.compare_disk(i, &local.to_string_lossy(), None)?;
+				ensure(
+					fingerprint == vmware::chain_fingerprint(&local, &self.mount)?,
+					tr!("Aktarım sırasında kaynak descriptor zinciri değişti"),
+				)?;
+			}
+		}
+		self.save_state()
+	}
+	fn compare_disk(&mut self, i: usize, source: &str, workdir: Option<&Path>) -> Result<()> {
+		let pool = self.start_nbd_pool(i, source, "compare", workdir)?;
+		let result = self.compare_with_pool(i, &pool);
+		let stopped = self.stop_nbd_pool(&pool);
+		result?;
+		stopped
+	}
+	fn compare_with_pool(&mut self, i: usize, pool: &[usize]) -> Result<()> {
+		let sockets: Vec<_> = pool.iter().map(|&n| self.nbds[n].socket.clone()).collect();
+		let target = self.targets[i].path.clone();
+		let size = self.sizes[i];
+		let verification = self.cfg.transfer.verification;
+		let whole = [disk::Range {
+			start: 0,
+			length: size,
+		}];
+		let mut observe = |report: &crate::transfer::CompareReport| {
+			self.journal.progress(
+				report.compared_bytes,
+				report.planned_bytes,
+				&tr!(
+					"Disk {i}: son karşılaştırma {done} / {total}; uyuşmayan {bad}",
+					i = i,
+					done = progress::format_bytes(report.compared_bytes as f64),
+					total = progress::format_bytes(report.planned_bytes as f64),
+					bad = progress::format_bytes(report.mismatched_bytes as f64)
+				),
+			)
+		};
+		let (bad, report) = crate::transfer::compare_ranges(
+			&sockets,
+			&target,
+			&whole,
+			size,
+			verification,
+			&mut observe,
+		)?;
+		let record = self.journal.dir.join(format!("final-compare-{i}.json"));
+		process::write_private(&record, disk::encode_ranges(&bad))?;
+		self.journal.resource(
+			"final-compare",
+			&[&i.to_string(), &record.to_string_lossy()],
+		)?;
+		if bad.is_empty() {
+			return self.journal.log(
+				"INFO",
+				&tr!(
+					"Disk {i}: son karşılaştırma eşit; {bytes} bayt, {seconds:.1} sn",
+					i = i,
+					bytes = report.compared_bytes,
+					seconds = report.elapsed_seconds
+				),
+			);
+		}
+		let bytes: u64 = bad.iter().map(|r| r.length).sum();
+		self.journal.log(
+			"WARN",
+			&tr!(
+				"Disk {i}: son karşılaştırmada {count} bölge ({bytes} bayt) uyuşmadı; kayıt: {record}",
+				i = i,
+				count = bad.len(),
+				bytes = bytes,
+				record = record.display()
+			),
+		)?;
+		let limit = repair_limit(size);
+		ensure(
+			bytes <= limit,
+			tr!(
+				"Disk {i}: uyuşmayan {bytes} bayt onarım sınırını ({limit} bayt) aşıyor; onarılmadı",
+				i = i,
+				bytes = bytes,
+				limit = limit
+			),
+		)?;
+		let verified = self
+			.journal
+			.dir
+			.join(format!("final-repair-{i}.verified.jsonl"));
+		self.copy_ranges(i, pool, &bad, &verified)?;
+		let (still, _) = crate::transfer::compare_ranges(
+			&sockets,
+			&target,
+			&bad,
+			size,
+			verification,
+			|_: &crate::transfer::CompareReport| Ok(()),
+		)?;
+		ensure(
+			still.is_empty(),
+			tr!(
+				"Disk {i}: onarılan bölgeler ikinci karşılaştırmada da uyuşmadı",
+				i = i
+			),
+		)?;
+		self.final_repaired = Some(self.final_repaired.unwrap_or(0) + bytes);
+		self.save_state()?;
+		self.journal.resource(
+			"final-compare-repaired",
+			&[&i.to_string(), &bytes.to_string()],
+		)?;
+		self.journal.log(
+			"WARN",
+			&tr!(
+				"Disk {i}: {bytes} bayt onarıldı ve yeniden karşılaştırıldı; parça doğrulamasının kaçırdığı bir fark olduğu için kaynak ve depolama incelenmeli",
+				i = i,
+				bytes = bytes
+			),
+		)
 	}
 	fn qmp(&mut self, operation: impl FnOnce(&mut Qmp) -> Result<String>) -> Result<String> {
 		let socket = PathBuf::from(format!("/run/qemu-server/{}.qmp", self.cfg.vmid));
@@ -2265,6 +2460,48 @@ impl<E: CommandExecutor> Engine<E> {
 		};
 		self.require_source_off()
 	}
+}
+
+/// Son karşılaştırmanın onarabileceği en fazla bayt: diskin %1'i, en az 64 MiB.
+/// Daha büyük uyuşmazlık yaygın bir soruna işaret eder; onarmak yerine durulur.
+fn repair_limit(size: u64) -> u64 {
+	(size / 100).max(64 * 1024 * 1024)
+}
+
+fn prompt_confirmation(
+	message: &str,
+	mut input: impl BufRead,
+	mut output: impl Write,
+) -> Result<()> {
+	const ATTEMPTS: usize = 3;
+	let prompt = tr!("{message} [EVET yazın]: ", message = message);
+	let expected = tr!("EVET");
+	let mut answer = Vec::new();
+	for remaining in (0..ATTEMPTS).rev() {
+		output.write_all(prompt.as_bytes())?;
+		output.flush()?;
+		answer.clear();
+		if input.read_until(b'\n', &mut answer)? == 0 {
+			return Err(Error(tr!("Operatör iptal etti")));
+		}
+		if std::str::from_utf8(&answer).is_ok_and(|answer| answer.trim() == expected) {
+			return Ok(());
+		}
+		if remaining > 0 {
+			writeln!(
+				output,
+				"{}",
+				tr!(
+					"Onay sözcüğü eşleşmedi. Yeniden deneyin ({remaining} deneme hakkı).",
+					remaining = remaining
+				)
+			)?;
+		}
+	}
+	Err(Error(tr!(
+		"{attempts} denemede onay alınamadı. İşlem iptal edildi.",
+		attempts = ATTEMPTS
+	)))
 }
 
 #[cfg(test)]

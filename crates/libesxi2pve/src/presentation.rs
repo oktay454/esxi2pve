@@ -102,6 +102,7 @@ pub fn phase_label(phase: &str) -> String {
 		"online_precopy" => tr!("Çevrimiçi ön kopya"),
 		"source_shutdown" => tr!("Kaynak kapanışı"),
 		"snapshot_final_replay" => tr!("Son fark aktarımı"),
+		"final_compare" => tr!("Son karşılaştırma"),
 		"live_clone_final_replay" => tr!("Son klon farkları"),
 		"target_configuration" => tr!("Hedef yapılandırması"),
 		"service_readiness" => tr!("Hizmet denetimi"),

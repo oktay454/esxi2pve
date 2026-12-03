@@ -22,6 +22,8 @@ const REPLY_MAGIC: u32 = 0x6744_6698;
 const EXPORT_FLAGS: u16 = 3; // HAS_FLAGS | READ_ONLY
 const MAX_READ: usize = 4 * 1024 * 1024;
 pub(super) const MAX_FILES: usize = 32;
+/// Her paralel QEMU okuyucusu zincirdeki her dosya için ayrı bağlantı açar.
+const MAX_CLIENTS: usize = MAX_FILES * crate::transfer::MAX_SOURCE_READERS + 4;
 
 pub(super) struct Server {
 	socket: PathBuf,
@@ -120,7 +122,7 @@ fn serve(
 		}
 		match listener.accept() {
 			Ok((stream, _)) => {
-				if clients.len() >= MAX_FILES + 4 {
+				if clients.len() >= MAX_CLIENTS {
 					continue;
 				}
 				let control = match stream.try_clone() {

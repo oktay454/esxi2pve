@@ -1,4 +1,5 @@
 //! Sınırlı, uyarlanabilir ve kalıcı doğrulamalı fark aktarımı.
+mod compare;
 mod controller;
 mod nbd;
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
 	disk::{self, Range},
 	ensure, json, sha256,
 };
+pub use compare::{CompareReport, compare_ranges};
 use controller::{Controller, Probe, Samples};
 use nbd::{Reader, Reply};
 use std::{
@@ -13,7 +15,7 @@ use std::{
 	fs::{File, OpenOptions},
 	io::Write,
 	os::unix::fs::{FileExt, OpenOptionsExt},
-	path::Path,
+	path::{Path, PathBuf},
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -26,6 +28,8 @@ pub const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const GROUP_BYTES: usize = 64 * 1024 * 1024;
 const GROUP_ITEMS: usize = 4096;
 const MAX_RETRIES: u64 = 3;
+/// Aynı donmuş kaynak için açılabilecek bağımsız NBD okuma yolu üst sınırı.
+pub const MAX_SOURCE_READERS: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verification {
 	Direct,
@@ -45,6 +49,8 @@ pub struct TransferOptions {
 	pub memory_bytes: usize,
 	pub verification: Verification,
 	pub read_timeout: Duration,
+	/// Aynı salt okunur kaynak zinciri için paralel okuma yolu (NBD sunucusu) sayısı.
+	pub source_readers: usize,
 }
 impl Default for TransferOptions {
 	fn default() -> Self {
@@ -53,6 +59,7 @@ impl Default for TransferOptions {
 			memory_bytes: 128 * 1024 * 1024,
 			verification: Verification::Direct,
 			read_timeout: Duration::from_secs(120),
+			source_readers: 4,
 		}
 	}
 }
@@ -63,6 +70,13 @@ impl TransferOptions {
 				&& (16 * 1024 * 1024..=1024 * 1024 * 1024).contains(&self.memory_bytes)
 				&& !self.read_timeout.is_zero(),
 			tr!("G/Ç derinliği 1..64, bellek 16..1024 MiB ve zaman aşımı pozitif olmalı"),
+		)?;
+		ensure(
+			(1..=MAX_SOURCE_READERS).contains(&self.source_readers),
+			tr!(
+				"Kaynak okuma yolu sayısı 1..{max} olmalı",
+				max = MAX_SOURCE_READERS
+			),
 		)
 	}
 }
@@ -570,19 +584,51 @@ pub fn copy(
 	options: &TransferOptions,
 	observe: impl FnMut(&TransferReport) -> Result<()>,
 ) -> Result<TransferReport> {
+	copy_parallel(
+		&[socket.to_path_buf()],
+		target,
+		ranges,
+		size,
+		journal,
+		options,
+		observe,
+	)
+}
+/// [`copy`] ile aynı doğrulama sırasını korur; parçaları aynı donmuş kaynağı
+/// sunan birden çok NBD soketine dağıtır. Her parçanın tek okuyucusu ve tek
+/// yazma sahibi vardır. Bütün soketler aynı içeriği ve kapasiteyi sunmalıdır.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_parallel(
+	sockets: &[PathBuf],
+	target: &Path,
+	ranges: &[Range],
+	size: u64,
+	journal: &Path,
+	options: &TransferOptions,
+	observe: impl FnMut(&TransferReport) -> Result<()>,
+) -> Result<TransferReport> {
 	options.validate()?;
 	disk::validate_ranges(ranges, size)?;
 	probe_target(target, size, options.verification)?;
 	let probe = Probe::new(target);
 	let storage: Arc<dyn Target> = Arc::new(LocalTarget::open(target, options.verification)?);
 	copy_inner(
-		socket, storage, probe, ranges, size, journal, options, observe,
+		sockets, storage, probe, ranges, size, journal, options, observe,
 	)
+}
+/// En az bekleyen isteği olan okuyucu; eşitlikte ilk sıradaki.
+fn least_busy(readers: &[Reader]) -> usize {
+	(0..readers.len())
+		.min_by_key(|&i| readers[i].len())
+		.unwrap_or(0)
+}
+fn in_flight(readers: &[Reader]) -> usize {
+	readers.iter().map(Reader::len).sum()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn copy_inner(
-	socket: &Path,
+	sockets: &[PathBuf],
 	target: Arc<dyn Target>,
 	mut probe: Probe,
 	ranges: &[Range],
@@ -617,7 +663,18 @@ fn copy_inner(
 		observe(&report)?;
 		return Ok(report);
 	}
-	let mut reader = Reader::connect(socket, size, options.read_timeout)?;
+	ensure(
+		(1..=MAX_SOURCE_READERS).contains(&sockets.len()),
+		tr!(
+			"Kaynak okuma yolu sayısı 1..{max} olmalı",
+			max = MAX_SOURCE_READERS
+		),
+	)?;
+	let mut readers = sockets
+		.iter()
+		.map(|socket| Reader::connect(socket, size, options.read_timeout))
+		.collect::<Result<Vec<_>>>()?;
+	let mut peak_in_flight = 0usize;
 	let stop = AtomicBool::new(false);
 	let (input, inputs) = mpsc::sync_channel(8);
 	let (groups, batches) = mpsc::sync_channel(1);
@@ -666,7 +723,7 @@ fn copy_inner(
 			let mut ready = VecDeque::<Reply>::new();
 			let mut retry_queue = VecDeque::new();
 			let mut input = Some(input);
-			let mut control = Controller::new(options.max_depth);
+			let mut control = Controller::new(options.max_depth, readers.len().max(2));
 			let mut writes = Samples::default();
 			let mut flushes = Samples::default();
 			let mut source_saturated = false;
@@ -721,14 +778,14 @@ fn copy_inner(
 						Ok(Event::Done) => {
 							ensure(
 								next.is_none()
-									&& ready.is_empty() && reader.len() == 0
+									&& ready.is_empty() && in_flight(&readers) == 0
 									&& retry_queue.is_empty() && reserved == 0
 									&& report.verified_bytes == planned
 									&& report.verified_chunks == chunks,
 								tr!("Aktarım kapsamı tamamlanmadı"),
 							)?;
 							report.elapsed_seconds = started.elapsed().as_secs_f64();
-							report.peak_in_flight = reader.peak_pending;
+							report.peak_in_flight = peak_in_flight;
 							report.queue_depth = control.depth;
 							writeln!(metrics, "{}", report.json(options.verification).encode())?;
 							metrics.sync_all()?;
@@ -741,10 +798,12 @@ fn copy_inner(
 						}
 					}
 				}
-				while reader.len() < control.depth {
+				while in_flight(&readers) < control.depth {
 					if let Some(chunk) = retry_queue.pop_front() {
-						reader.submit(chunk)?;
+						let index = least_busy(&readers);
+						readers[index].submit(chunk)?;
 						report.read_requests += 1;
+						peak_in_flight = peak_in_flight.max(in_flight(&readers));
 						busy = true;
 						continue;
 					}
@@ -759,14 +818,20 @@ fn copy_inner(
 					reserved += chunk.length;
 					report.peak_buffer_bytes =
 						report.peak_buffer_bytes.max(reserved + 3 * CHUNK_BYTES);
-					reader.submit(chunk)?;
+					let delay = control.issue_delay(chunk.length);
+					let index = least_busy(&readers);
+					readers[index].submit(chunk)?;
 					report.read_requests += 1;
+					peak_in_flight = peak_in_flight.max(in_flight(&readers));
 					next = plan.next();
-					next_issue = Instant::now() + control.delay;
+					next_issue = Instant::now() + delay;
 					busy = true;
 				}
-				source_saturated |= reader.len() >= control.depth;
-				if let Some(packet) = reader.poll()? {
+				source_saturated |= in_flight(&readers) >= control.depth;
+				for reader in &mut readers {
+					let Some(packet) = reader.poll()? else {
+						continue;
+					};
 					report.read_ms += packet.read_ms;
 					received += packet.bytes.len() as u64;
 					if let Some(reply) = &packet.chunk.retry_reply {
@@ -792,7 +857,7 @@ fn copy_inner(
 					}
 				}
 				if next.is_none()
-					&& reader.len() == 0
+					&& in_flight(&readers) == 0
 					&& ready.is_empty()
 					&& let Some(sender) = input.take()
 				{
@@ -818,7 +883,7 @@ fn copy_inner(
 					);
 					report.queue_depth = control.depth;
 					report.elapsed_seconds = started.elapsed().as_secs_f64();
-					report.peak_in_flight = reader.peak_pending;
+					report.peak_in_flight = peak_in_flight;
 					let mut row = report.json(options.verification);
 					if let json::Value::Object(fields) = &mut row {
 						fields.insert("epoch".into(), json::number(crate::process::epoch()));

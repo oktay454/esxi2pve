@@ -28,17 +28,19 @@ esxi2pve migrate --method snapshot-iterative \
 	--storage local-lvm --bridge vmbr0 --iterations 0
 ```
 
-Kaynak kapatılmadan önce onay istenir. `--start` olmadan hedef kapalı bırakılır. `--start` ile TCP sağlık denetimi zorunludur. Live Mirror ayrıca ayrı yerel geçici depolama gerektirir.
+Başlangıçta ve kaynak kapatılmadan önce onay istenir. Her onayda ilk giriş dahil üç deneme hakkı vardır. `--start` olmadan hedef kapalı bırakılır. `--start` ile TCP sağlık denetimi zorunludur. Live Mirror ayrıca ayrı yerel geçici depolama gerektirir.
 
 `snapshot-iterative` için `--source-backend san --san-lun WWID` ile VMFS5/VMFS6 üzerindeki VMDK verisi FC üzerinden okunabilir. PVE'deki her gerekli dm-multipath LUN'u için `--san-lun` tekrarlanır. `plan` ve `migrate` eşleşen aygıtları geçici olarak salt okunur (read-only) yapar ve çıkışta ilk erişim bayrağını geri yükler. [SAN kullanım örneği](https://github.com/oktay454/esxi2pve/blob/main/README.tr.md#fibre-channel-üzerinden-san-kaynağı).
 
 Dil `ESXI2PVE_LANG > LC_ALL > LC_MESSAGES > LANG` sırasıyla seçilir. Türkçe yerel ayarlar Türkçe, diğer değerler İngilizce seçer. Örnek: `ESXI2PVE_LANG=tr esxi2pve --help`.
 
-Terminal disk başına aktarılan miktarı, toplamı ve ortalama hızı gösterir. Fark aktarımında bu miktar doğrulanan baytlardır. Günlükler `/var/log/esxi2pve`, iş durumu `/var/lib/esxi2pve` altında tutulur. İş sonunda kendi snapshotları birleştirilir ve kaynak kilidi bırakılır. Aktarım başarısızsa işin oluşturduğu hedef VM, açıldıktan sonra aldığı yazmalarla birlikte silinir. Temizlik sonuçları için `RECOVERY.txt`, `state.json` ve komut çıktılarını inceleyin.
+Terminal disk başına aktarılan miktarı, toplamı ve ortalama hızı gösterir. Fark aktarımında bu miktar doğrulanan baytlardır. Günlükler `/var/log/esxi2pve`, iş durumu `/var/lib/esxi2pve` altında tutulur. İş sonunda kaynak kilidi bırakılır. Kendi ESXi snapshotları `--remove-snapshots` verilmedikçe yerinde bırakılır ve kaydedilir. Aktarım başarısızsa işin oluşturduğu hedef VM, açıldıktan sonra aldığı yazmalarla birlikte silinir. Temizlik sonuçları için `RECOVERY.txt`, `state.json` ve komut çıktılarını inceleyin.
+
+Bash tamamlayıcısını `source <(esxi2pve completion bash)` ile yükleyin.
 
 Uyumluluk sınırları, depolama gereksinimleri, sabit derleme ve kurtarma adımları için [tam kullanım belgesini](https://github.com/oktay454/esxi2pve/blob/main/README.tr.md) okuyun.
 
-Fark aktarımı uyarlanabilir, sınırlı eşzamansız NBD okumaları ve kalıcı SHA-256 doğrulaması kullanır. Sınırlar: `--io-max-depth 1..64`, `--io-memory-mib 16..1024`. Varsayılanlar 16 ve 128 MiB'dir. Doğrudan geri okuma varsayılandır; `--verify-read buffered` açık seçimi uyarı yazar. [Aktarım motoru](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.tr.md).
+Fark aktarımı uyarlanabilir, sınırlı eşzamansız NBD okumaları ve kalıcı SHA-256 doğrulaması kullanır. Sınırlar: `--io-max-depth 1..64`, `--io-memory-mib 16..1024`, `--source-readers 1..16`. Varsayılanlar 16, 128 MiB ve 4'tür. `--final-compare`, hedef başlatılmadan önce tam disk karşılaştırması ve uyuşmayan bölgelerin doğrulamalı onarımını ekler. Doğrudan geri okuma varsayılandır; `--verify-read buffered` açık seçimi uyarı yazar. [Aktarım motoru](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.tr.md).
 
 ## Lisans
 

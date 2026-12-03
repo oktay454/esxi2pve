@@ -19,6 +19,15 @@ fn help() -> &'static str {
 	}
 }
 
+const BASH_COMPLETION: &str = include_str!("completion.bash");
+
+fn completion(args: &[String]) -> Result<&'static str> {
+	match args {
+		[_, shell] if shell == "bash" => Ok(BASH_COMPLETION),
+		_ => Err(Error(tr!("completion için kabuk gerekli: bash"))),
+	}
+}
+
 fn value(args: &[String], i: &mut usize) -> Result<String> {
 	*i += 1;
 	args.get(*i)
@@ -49,6 +58,8 @@ fn parse(args: &[String]) -> Result<Config> {
 			"--yes" => cfg.yes = true,
 			"--verbose" => cfg.verbose = true,
 			"--start" => cfg.start = true,
+			"--final-compare" => cfg.final_compare = true,
+			"--remove-snapshots" => cfg.remove_snapshots = true,
 			"--method" | "--mode" => {
 				cfg.method = Method::parse(&value(args, &mut i)?)?;
 				method = true;
@@ -82,6 +93,7 @@ fn parse(args: &[String]) -> Result<Config> {
 				cfg.command_timeout = Duration::from_secs(numeric(value(args, &mut i)?, opt)?)
 			}
 			"--io-max-depth" => cfg.transfer.max_depth = numeric(value(args, &mut i)?, opt)?,
+			"--source-readers" => cfg.transfer.source_readers = numeric(value(args, &mut i)?, opt)?,
 			"--io-memory-mib" => {
 				let mib: usize = numeric(value(args, &mut i)?, opt)?;
 				cfg.transfer.memory_bytes = mib
@@ -152,7 +164,11 @@ fn main_result() -> Result<()> {
 	let json_output = json_count == 1 || !io::stdout().is_terminal();
 	args.retain(|arg| arg != "--json");
 	if args.is_empty() {
-		return Err(Error(tr!("Komut: plan | migrate | status")));
+		return Err(Error(tr!("Komut: plan | migrate | status | completion")));
+	}
+	if args[0] == "completion" {
+		print!("{}", completion(&args)?);
+		return Ok(());
 	}
 	if args[0] == "status" {
 		if args.len() != 2 {
@@ -165,7 +181,7 @@ fn main_result() -> Result<()> {
 		return Ok(());
 	}
 	if !matches!(args[0].as_str(), "plan" | "migrate") {
-		return Err(Error(tr!("Komut: plan | migrate | status")));
+		return Err(Error(tr!("Komut: plan | migrate | status | completion")));
 	}
 	let report = Migration::new(parse(&args)?).run()?;
 	let result = json::object([
@@ -248,10 +264,14 @@ mod tests {
 	#[test]
 	fn transfer_limits_and_verification_are_validated() {
 		let cfg = parse(&args(
-			"--io-max-depth 8 --io-memory-mib 64 --verify-read buffered",
+			"--io-max-depth 8 --io-memory-mib 64 --verify-read buffered --source-readers 6",
 		))
 		.unwrap();
 		assert_eq!(cfg.transfer.max_depth, 8);
+		assert_eq!(cfg.transfer.source_readers, 6);
+		assert!(!cfg.final_compare);
+		assert!(parse(&args("--final-compare")).unwrap().final_compare);
+		assert_eq!(parse(&args("")).unwrap().transfer.source_readers, 4);
 		assert_eq!(cfg.transfer.memory_bytes, 64 * 1024 * 1024);
 		assert_eq!(
 			cfg.transfer.verification,
@@ -264,12 +284,48 @@ mod tests {
 		for invalid in [
 			"--io-max-depth 0",
 			"--io-max-depth 65",
+			"--source-readers 0",
+			"--source-readers 17",
 			"--io-memory-mib 15",
 			"--io-memory-mib 1025",
 			"--io-memory-mib 18446744073709551615",
 			"--verify-read automatic",
 		] {
 			assert!(parse(&args(invalid)).is_err(), "{invalid}");
+		}
+	}
+	#[test]
+	fn snapshot_removal_is_opt_in() {
+		assert!(!parse(&args("")).unwrap().remove_snapshots);
+		assert!(parse(&args("--remove-snapshots")).unwrap().remove_snapshots);
+		assert!(parse(&args("--remove-snapshots --remove-snapshots")).is_err());
+	}
+	#[test]
+	fn bash_completion_lists_every_option_in_the_help() {
+		let cli = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+		let script = completion(&cli("completion bash")).unwrap();
+		assert!(script.contains("complete -F _Esxi2pveComplete esxi2pve"));
+		for shell in ["", "zsh", "bash extra"] {
+			assert!(completion(&cli(&format!("completion {shell}"))).is_err());
+		}
+		for help in [
+			include_str!("../locales/tr/help.txt"),
+			include_str!("../locales/en/help.txt"),
+		] {
+			for option in help
+				.split_whitespace()
+				.filter(|w| w.starts_with("--") && w.len() > 2)
+				.map(|w| w.trim_end_matches([',', '.', ';', ')']))
+				.filter(|w| !matches!(*w, "--version"))
+			{
+				assert!(
+					script.contains(&format!(" {option} "))
+						|| script.contains(&format!("{option}|"))
+						|| script.contains(&format!("|{option})"))
+						|| script.contains(&format!("\"{option} ")),
+					"{option}"
+				);
+			}
 		}
 	}
 	#[test]

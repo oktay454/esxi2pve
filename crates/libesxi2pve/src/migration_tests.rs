@@ -1,5 +1,50 @@
 use super::*;
+use crate::i18n::{Language, enter_language};
 use std::process::Command;
+
+#[test]
+fn confirmation_accepts_corrected_input_in_both_languages() {
+	for (language, input, prompt, attempts) in [
+		(Language::English, &b"Y\nYES\n"[..], "[type YES]", 2),
+		(
+			Language::Turkish,
+			&b"\xff\n\n EVET \r\n"[..],
+			"[EVET yazın]",
+			3,
+		),
+	] {
+		let _language = enter_language(language);
+		let mut output = Vec::new();
+		prompt_confirmation("?", input, &mut output).unwrap();
+		assert_eq!(
+			str::from_utf8(&output).unwrap().matches(prompt).count(),
+			attempts
+		);
+	}
+}
+
+#[test]
+fn confirmation_rejects_three_incorrect_answers() {
+	let _language = enter_language(Language::English);
+	let mut input = &b"Y\n\nYes\nYES\n"[..];
+	let mut output = Vec::new();
+	let error = prompt_confirmation("Continue?", &mut input, &mut output).unwrap_err();
+	assert!(error.to_string().contains("after 3 attempts"));
+	assert_eq!(input, b"YES\n");
+	let output = str::from_utf8(&output).unwrap();
+	assert_eq!(output.matches("[type YES]").count(), 3);
+	assert!(output.contains("(2 remaining)"));
+	assert!(output.contains("(1 remaining)"));
+}
+
+#[test]
+fn confirmation_cancels_immediately_at_eof() {
+	let _language = enter_language(Language::English);
+	let mut output = Vec::new();
+	let error = prompt_confirmation("Continue?", io::empty(), &mut output).unwrap_err();
+	assert_eq!(error.to_string(), "Operation cancelled by the operator");
+	assert_eq!(output, b"Continue? [type YES]: ");
+}
 
 struct FakeEsxi {
 	mount: PathBuf,
@@ -345,6 +390,7 @@ impl Fixture {
 			storage: "local-lvm".into(),
 			execute: true,
 			yes: true,
+			remove_snapshots: true,
 			iterations: 0,
 			log_root: root.join("log"),
 			state_root: root.join("state"),
@@ -454,6 +500,19 @@ fn snapshot_zero_iterations_final_delta() {
 	f.engine.snapshot_iterative().unwrap();
 	f.compare();
 	assert_eq!(f.engine.journal.executor.snapshots.len(), 1);
+	// QEMU fark motoru klon taban özetlerini kullanmaz; tam tarama yapılmaz.
+	assert!(!f.engine.journal.dir.join("target-0.sha256").exists());
+	// Son fark aynı donmuş zincir için paralel okuma yollarıyla uygulanır.
+	let readers = f
+		.engine
+		.journal
+		.executor
+		.seen
+		.iter()
+		.filter(|s| s.starts_with("qemu-nbd "))
+		.count();
+	assert_eq!(readers, f.engine.cfg.transfer.source_readers);
+	assert!(f.engine.nbds.iter().all(|n| n.stopped));
 	assert!(
 		f.engine
 			.journal
@@ -462,6 +521,82 @@ fn snapshot_zero_iterations_final_delta() {
 			.iter()
 			.any(|s| s.contains("qemu-img map"))
 	);
+}
+#[test]
+fn final_compare_matches_after_a_clean_final_delta() {
+	let mut f = Fixture::new(Method::SnapshotIterative);
+	f.engine.cfg.final_compare = true;
+	f.engine.snapshot_iterative().unwrap();
+	f.compare();
+	assert_eq!(f.engine.final_repaired, Some(0));
+	let record = f.engine.journal.dir.join("final-compare-0.json");
+	assert_eq!(process::read_text(&record).unwrap().trim(), "[]");
+	assert!(
+		!f.engine
+			.journal
+			.dir
+			.join("final-repair-0.verified.jsonl")
+			.exists()
+	);
+	let state = json::parse(&process::read_text(&f.engine.journal.dir.join("state.json")).unwrap())
+		.unwrap();
+	assert_eq!(
+		state
+			.get("final_compare_repaired_bytes")
+			.unwrap()
+			.integer()
+			.unwrap(),
+		0
+	);
+	assert!(f.engine.nbds.iter().all(|n| n.stopped));
+}
+#[test]
+fn final_compare_repairs_only_the_damaged_block_and_records_it() {
+	let mut f = Fixture::new(Method::SnapshotIterative);
+	f.engine.snapshot_iterative().unwrap();
+	// Parça doğrulamasının göremeyeceği, plan dışı bir hedef hasarı.
+	let target = f.engine.targets[0].path.clone();
+	let mut bytes = fs::read(&target).unwrap();
+	bytes[6 * 1024 * 1024 + 3] ^= 0x5a;
+	fs::write(&target, &bytes).unwrap();
+	f.engine.final_compare().unwrap();
+	f.compare();
+	let block = 4 * 1024 * 1024u64;
+	assert_eq!(f.engine.final_repaired, Some(block));
+	let record = process::read_text(&f.engine.journal.dir.join("final-compare-0.json")).unwrap();
+	assert_eq!(
+		disk::encode_ranges(&[disk::Range {
+			start: block,
+			length: block,
+		}]),
+		record
+	);
+	let repaired =
+		process::read_text(&f.engine.journal.dir.join("final-repair-0.verified.jsonl")).unwrap();
+	assert_eq!(repaired.lines().count(), 1);
+	let resources = process::read_text(&f.engine.journal.dir.join("resources.jsonl")).unwrap();
+	assert!(resources.contains("final-compare-repaired"));
+}
+#[test]
+fn final_compare_is_rejected_where_it_cannot_apply() {
+	for (method, engine) in [
+		(Method::Offline, DeltaEngine::Qemu),
+		(Method::LiveClone, DeltaEngine::Qemu),
+		(Method::SnapshotIterative, DeltaEngine::Clone),
+	] {
+		let cfg = Config {
+			method,
+			delta_engine: engine,
+			final_compare: true,
+			esxi: "192.0.2.10".into(),
+			esxi_vmid: 1,
+			vmid: 100,
+			..Config::default()
+		};
+		assert!(cfg.validate().is_err());
+	}
+	assert_eq!(super::repair_limit(8 * 1024 * 1024), 64 * 1024 * 1024);
+	assert_eq!(super::repair_limit(200 << 30), 2 << 30);
 }
 #[test]
 fn snapshot_iteration_chain() {
@@ -476,6 +611,7 @@ fn live_clone_final_hash_verification() {
 	let mut f = Fixture::new(Method::LiveClone);
 	f.engine.live_clone().unwrap();
 	f.compare();
+	assert!(f.engine.journal.dir.join("target-0.sha256").exists());
 	assert!(
 		f.engine
 			.journal
@@ -858,6 +994,32 @@ fn successful_migration_consolidates_its_snapshots_newest_first() {
 		.collect();
 	assert_eq!(removals.len(), 2);
 	assert!(removals[0].ends_with("'1' '2' '0'") && removals[1].ends_with("'1' '1' '0'"));
+}
+
+#[test]
+fn snapshots_are_left_on_esxi_unless_removal_is_requested() {
+	for transfer_fails in [false, true] {
+		let mut f = Fixture::new(Method::SnapshotIterative);
+		f.engine.cfg.iterations = 1;
+		f.engine.cfg.remove_snapshots = false;
+		if transfer_fails {
+			f.engine.journal.executor.fail = "qemu-img convert ".into();
+		}
+		assert_eq!(f.perform_connected().is_err(), transfer_fails);
+		let executor = &f.engine.journal.executor;
+		assert!(!executor.snapshots.is_empty());
+		assert!(!executor.seen.iter().any(|s| s.contains("snapshot.remove")));
+		assert!(!f.engine.snapshots_cleaned);
+		assert!(!f.source_lock_dir().exists());
+		assert_eq!(f.engine.target_destroyed, transfer_fails);
+		let resources = fs::read_to_string(f.engine.journal.dir.join("resources.jsonl")).unwrap();
+		assert_eq!(
+			resources.matches("\"snapshot-kept\"").count(),
+			f.engine.snapshots.len()
+		);
+		let recovery = fs::read_to_string(f.engine.journal.dir.join("RECOVERY.txt")).unwrap();
+		assert!(recovery.contains("--remove-snapshots"), "{recovery}");
+	}
 }
 
 #[test]

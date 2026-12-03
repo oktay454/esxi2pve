@@ -21,7 +21,7 @@ ESXI2PVE_LANG=en esxi2pve --help
 LANG=tr_TR.UTF-8 esxi2pve --help
 ```
 
-Higher-priority variables still take precedence in the last example. Interactive confirmation requires `EVET` in Turkish and `YES` in English; `--yes` works identically in either language. Help, application errors, descriptive log messages and `RECOVERY.txt` use the selected language. Commands, options, JSON keys, phase identifiers and filenames remain stable. State and event records include `language: "tr"` or `"en"`. Existing records are not translated retroactively. Raw SSH/QEMU/PVE and operating-system output is preserved.
+Higher-priority variables still take precedence in the last example. Interactive confirmation requires `EVET` in Turkish and `YES` in English. Each prompt allows three attempts, including the first. `--yes` accepts both prompts in either language. Help, application errors, descriptive log messages and `RECOVERY.txt` use the selected language. Commands, options, JSON keys, phase identifiers and filenames remain stable. State and event records include `language: "tr"` or `"en"`. Existing records are not translated retroactively. Raw SSH/QEMU/PVE and operating-system output is preserved.
 
 ## Building from source
 
@@ -48,6 +48,15 @@ For amd64 (`x86_64-unknown-linux-gnu`), `.cargo/config.toml` enables `-C target-
 Run Cargo from the repository root so it reads `.cargo/config.toml`. When building from elsewhere with `--manifest-path`, also pass the repository configuration using `--config`. To inspect static linking, use `file` and `readelf`: the binary should report `static-pie linked` with neither an ELF interpreter (`INTERP`) nor shared-library dependencies (`NEEDED`).
 
 Deploy the resulting `esxi2pve` binary to the target PVE node. No Rust runtime or separate Rust library file is required. External SSH/QEMU/PVE tools must still be available on the target. Both packages share the root lock file, build configuration and release profile. The default package is the CLI; use `--workspace` for both packages or `-p libesxi2pve` to select the library.
+
+Bash completion can be loaded into the current shell, or installed system-wide with the Debian `bash-completion` package:
+
+```console
+source <(esxi2pve completion bash)
+esxi2pve completion bash > /etc/bash_completion.d/esxi2pve
+```
+
+Fixed values, options and directories are completed. On PVE, `--storage`, `--bridge` and `--san-lun` are suggested from `pvesm status`, Linux bridges and dm-multipath WWIDs.
 
 ## Requirements
 
@@ -85,14 +94,16 @@ Sequence:
 1. Acquire the local target VMID lock, inspect the source and validate the selected read-only source access. After operator confirmation, acquire the source lock and recheck source hardware.
 2. Create the target VM powered off with a `migrate` lock and allocate new raw disks.
 3. Request a snapshot with `vim-cmd vmsvc/snapshot.create VMID NAME DESCRIPTION 0 1`: no memory snapshot, guest filesystem quiescing requested. Verify its ID and that every disk switched to a new descriptor.
-4. Clone the frozen base using `vmkfstools -i ... -d thin`. Transfer it with `qemu-img convert -n`, perform a full `qemu-img compare`, and record local SHA-256 hashes. Remove only the verified temporary clone. The source VM remains running during this stage.
+4. Clone the frozen base using `vmkfstools -i ... -d thin`. Transfer it with `qemu-img convert -n` and perform a full `qemu-img compare`. Local SHA-256 block hashes are recorded only when the clone delta engine needs them as a baseline (`live-clone` or `--delta-engine clone`). Remove only the verified temporary clone. The source VM remains running during this stage.
 5. After cutover confirmation, request graceful shutdown with `vim-cmd vmsvc/power.shutdown VMID` and poll its power state. No forced power-off or reset is used.
 6. Validate the final snapshot descriptor's parent/CID chain. Use `qemu-img map` to select logical ranges containing data or explicit zeros in the top layer.
-7. Export the decoded chain through `qemu-nbd --read-only`. The Rust NBD client asynchronously reads those logical ranges and writes to the same guest offsets on the target. Batches of at most 64MiB are fsynced and read back for SHA-256 verification. The separate verification journal is also synced.
+7. Export the decoded chain through several independent `qemu-nbd --read-only` processes (`--source-readers`, default 4). QEMU serializes VMDK reads inside one process, so parallel reads need separate processes. The Rust NBD client distributes the logical ranges across them, giving each chunk one reader and one write owner. It asynchronously reads those ranges and writes to the same guest offsets on the target. Batches of at most 64MiB are fsynced and read back for SHA-256 verification. The separate verification journal is also synced.
 8. Attach the disks and verify again that the source is powered off. With `--start`, boot the target and check service readiness.
-9. Close source disk readers, consolidate and remove this job's ESXi snapshots, and release the source lock.
+9. Close source disk readers and release the source lock. This job's ESXi snapshots are kept by default; with `--remove-snapshots` they are consolidated and removed.
 
-The final delta stage does not scan the whole disk. Consistency relies on the initial full comparison, ordered parent/CID links, and verified readback of applied deltas. This is not an independent full-disk comparison at final cutover. Correct application shutdown is also necessary.
+By default the final delta stage does not scan the whole disk. Consistency relies on the initial full comparison, ordered parent/CID links, and verified readback of applied deltas. Chunk verification covers only planned ranges; a region missing from the delta map would not be detected. Correct application shutdown is also necessary.
+
+`--final-compare` (snapshot-iterative with `--delta-engine qemu`) adds an independent full-disk comparison after the final delta, while the source is off and before the target is attached or started. The frozen final chain and the target are read in parallel and compared byte by byte. Mismatched 4 MiB blocks are listed in `final-compare-N.json`, rewritten through the same verified transfer engine (`final-repair-N.verified.jsonl`) and compared again. Repair is limited to 1% of the disk or 64 MiB, whichever is larger; a larger mismatch or a second mismatch stops the operation. Any repair is reported as a warning and in `state.json` as `final_compare_repaired_bytes`, because it means chunk verification missed a difference. The comparison reads the whole disk during downtime.
 
 `--iterations 0` disables online delta rounds. The default six rounds take additional snapshots while the source runs, applying each newly frozen previous layer in order. Cutover begins once an iteration is below the default 64MiB convergence threshold. Without convergence, the final delta can be large.
 
@@ -120,9 +131,9 @@ The `san-ro-initial` and `san-ro-restored` entries in `resources.jsonl` record t
 
 ## Delta transfer engine
 
-Source reads, target writes and durable verification overlap in a bounded pipeline. The balanced I/O controller adjusts outstanding source requests according to observed latency and pressure. Defaults are chunks of at most 4 MiB, initial depth 2, maximum depth 16 and a 128 MiB data buffer budget.
+Source reads, target writes and durable verification overlap in a bounded pipeline. The balanced I/O controller adjusts outstanding source requests according to observed target latency and pressure. Defaults are chunks of at most 4 MiB, 4 parallel source readers, an initial depth equal to the reader count, maximum depth 16 and a 128 MiB data buffer budget.
 
-Use options such as `--io-max-depth 8 --io-memory-mib 64` to set explicit limits. Readback after persistence uses `O_DIRECT` by default, with support checked before transfer. Explicit `--verify-read buffered` permits page-cache readback and records a warning. A checksum mismatch retransfers only the affected chunk once; its reread source hash must match the original. A second mismatch, device error or sync failure stops the operation.
+Use options such as `--source-readers 8 --io-max-depth 8 --io-memory-mib 64` to set explicit limits. Readback after persistence uses `O_DIRECT` by default, with support checked before transfer. Explicit `--verify-read buffered` permits page-cache readback and records a warning. A checksum mismatch retransfers only the affected chunk once; its reread source hash must match the original. A second mismatch, device error or sync failure stops the operation.
 
 Workflow, control limits, failure behavior and metric files: [Transfer engine](docs/architecture.md).
 
@@ -180,6 +191,8 @@ Before snapshots, check 16GiB of free reserve per datastore. Before each clone, 
   commands/000001.result.json  exit code and timeout status
   target-0.sha256.pending      checksum progress during scanning
   final-ranges-0.verified.jsonl fsynced delta verification records
+  final-compare-0.json         mismatched ranges of --final-compare
+  final-repair-0.verified.jsonl verification records of repaired ranges
 ```
 
 Times use Unix epoch seconds. `source_connection`, `source_inspection`, `source_mount`, `source_lock` and `target_creation` are separate phases. The last eight lines/8KiB of failed-command stderr are included in the error message; the full file is preserved. `RECOVERY.txt` records attempted and confirmed creation, startup, shutdown and mounting. Live Mirror dependency warnings are shown only for that method after startup without verified independence. Files use mode 0600 and new private directories use 0700. SSH password prompts are not redirected to logs. `target_create_attempted` and `target_start_attempted` are written before their respective commands.
@@ -190,9 +203,9 @@ esxi2pve status /var/lib/esxi2pve/JOB
 
 This reads saved `state.json`; it does not query a live VM or confirm that the job is still running. For long QEMU operations, inspect the corresponding `.stderr`; local hash scans update `.sha256.pending` and the event log. Delta verification records are synced batch by batch. There is no automatic log rotation or retention policy; archive logs only after the job finishes.
 
-After a successful or failed transfer, the application consolidates and removes its own snapshots by ID with `vim-cmd vmsvc/snapshot.remove`, newest first, and releases the `.esxi2pve.lock` acquired by the job. It checks for completion of ESXi tasks and verifies snapshot removal. The source VM stays in place. `resources.jsonl` records any partial source clones.
+After a successful or failed transfer, the application releases the `.esxi2pve.lock` acquired by the job. By default it leaves its own snapshots on ESXi, writes their names and IDs to `resources.jsonl` as `snapshot-kept` and notes them in `RECOVERY.txt`. Consolidate them on ESXi before starting another snapshot job for the same source; a new job rejects an existing snapshot chain. With `--remove-snapshots`, it consolidates and removes its own snapshots by ID with `vim-cmd vmsvc/snapshot.remove`, newest first, waits for ESXi tasks to finish and verifies removal. The source VM stays in place. `resources.jsonl` records any partial source clones.
 
-On transfer failure, the application checks the job ID in the PVE target description, releases its `migrate` lock with `qm unlock`, stops a running target, and deletes it with `qm destroy`. Writes made after target startup are also discarded. Only confirmed allocations from this job are cleaned up among unreferenced volumes. A cleanup error does not interrupt other independent steps. A verified target is retained if only cleanup fails. `transfer_verified`, `target_destroyed`, `snapshots_cleaned` and `cleanup_errors` in `state.json` report the outcome.
+On transfer failure, the application checks the job ID in the PVE target description, releases its `migrate` lock with `qm unlock`, stops a running target, and deletes it with `qm destroy`. Writes made after target startup are also discarded. Only confirmed allocations from this job are cleaned up among unreferenced volumes. A cleanup error does not interrupt other independent steps. A verified target is retained if only cleanup fails. `transfer_verified`, `target_destroyed`, `remove_snapshots`, `snapshots_cleaned` and `cleanup_errors` in `state.json` report the outcome.
 
 The source lock is cooperative. Keep concurrent snapshot, disk and hardware changes out of the migration window. After SIGTERM/SIGKILL or a power failure, inspect the cleanup status in `RECOVERY.txt` and the command records. The application does not restart the source or resume an earlier job.
 

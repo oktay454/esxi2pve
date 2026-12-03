@@ -52,12 +52,16 @@ struct Behavior {
 }
 struct Server {
 	socket: PathBuf,
+	served: Arc<AtomicUsize>,
 	thread: Option<thread::JoinHandle<()>>,
 }
 impl Server {
 	fn new(temp: &Temp, source: Vec<u8>, behavior: Behavior) -> Self {
-		let socket = temp.p("n");
+		static NEXT: AtomicUsize = AtomicUsize::new(0);
+		let socket = temp.p(&format!("n{}", NEXT.fetch_add(1, Ordering::Relaxed)));
 		let listener = UnixListener::bind(&socket).unwrap();
+		let served = Arc::new(AtomicUsize::new(0));
+		let counter = Arc::clone(&served);
 		let thread = thread::spawn(move || {
 			let (mut stream, _) = listener.accept().unwrap();
 			stream.write_all(b"NBDMAGIC").unwrap();
@@ -97,6 +101,7 @@ impl Server {
 									count,
 								));
 								count += 1;
+								counter.fetch_add(1, Ordering::Relaxed);
 								position = 0;
 							}
 						}
@@ -151,6 +156,7 @@ impl Server {
 		});
 		Self {
 			socket,
+			served,
 			thread: Some(thread),
 		}
 	}
@@ -226,7 +232,7 @@ fn injected(
 	size: u64,
 ) -> Result<TransferReport> {
 	copy_inner(
-		&server.socket,
+		std::slice::from_ref(&server.socket),
 		target,
 		Probe::new(&temp.p("target")),
 		ranges,
@@ -523,6 +529,192 @@ fn pipelining_hides_simulated_source_latency_without_changing_data() {
 }
 
 #[test]
+fn parallel_sources_share_chunks_and_each_region_is_written_once() {
+	let temp = Temp::new();
+	let size = 8 * 1024 * 1024;
+	let path = temp.target(size);
+	let data = source(size as usize);
+	let behavior = Behavior {
+		delay_ms: 5,
+		..Behavior::default()
+	};
+	let servers: Vec<_> = (0..3)
+		.map(|_| Server::new(&temp, data.clone(), behavior))
+		.collect();
+	let sockets: Vec<_> = servers.iter().map(|s| s.socket.clone()).collect();
+	let ranges: Vec<_> = (0..48)
+		.map(|i| Range {
+			start: i * 131072,
+			length: 65536,
+		})
+		.collect();
+	let report = copy_parallel(
+		&sockets,
+		&path,
+		&ranges,
+		size,
+		&temp.p("verified"),
+		&TransferOptions::default(),
+		|_| Ok(()),
+	)
+	.unwrap();
+	assert_eq!(report.verified_bytes, 48 * 65536);
+	assert_eq!(report.read_requests, 48);
+	assert!(report.peak_in_flight >= 3);
+	for server in &servers {
+		assert!(server.served.load(Ordering::Relaxed) > 0);
+	}
+	assert_eq!(
+		servers
+			.iter()
+			.map(|s| s.served.load(Ordering::Relaxed))
+			.sum::<usize>(),
+		48
+	);
+	let actual = std::fs::read(&path).unwrap();
+	for (i, range) in ranges.iter().enumerate() {
+		let (start, end) = (range.start as usize, (range.start + range.length) as usize);
+		assert_eq!(&actual[start..end], &data[start..end]);
+		let gap_end = ((i + 1) * 131072).min(size as usize);
+		assert!(actual[end..gap_end].iter().all(|b| *b == 0));
+	}
+	let records = std::fs::read_to_string(temp.p("verified")).unwrap();
+	let offsets: BTreeSet<_> = records
+		.lines()
+		.map(|line| {
+			let value = json::parse(line).unwrap();
+			value.get("offset").unwrap().integer().unwrap()
+		})
+		.collect();
+	assert_eq!(records.lines().count(), 48);
+	assert_eq!(offsets.len(), 48);
+}
+#[test]
+fn source_reader_count_is_validated() {
+	for count in [0, MAX_SOURCE_READERS + 1] {
+		let options = TransferOptions {
+			source_readers: count,
+			..TransferOptions::default()
+		};
+		assert!(options.validate().is_err());
+	}
+	let temp = Temp::new();
+	let path = temp.target(512);
+	let error = copy_parallel(
+		&[],
+		&path,
+		&[Range {
+			start: 0,
+			length: 512,
+		}],
+		512,
+		&temp.p("verified"),
+		&TransferOptions::default(),
+		|_| Ok(()),
+	)
+	.unwrap_err();
+	assert!(!error.to_string().is_empty());
+}
+#[test]
+fn final_compare_finds_unplanned_damage_and_repair_restores_it() {
+	let temp = Temp::new();
+	let size = 9 * 1024 * 1024;
+	let data = source(size);
+	let path = temp.target(size as u64);
+	let mut written = data.clone();
+	// Planlanmamış bir bölge: parça doğrulamasının göremeyeceği hasar.
+	written[17] ^= 0x40;
+	written[size - 1] ^= 0x01;
+	std::fs::write(&path, &written).unwrap();
+	let whole = [Range {
+		start: 0,
+		length: size as u64,
+	}];
+	let servers: Vec<_> = (0..2)
+		.map(|_| Server::new(&temp, data.clone(), Behavior::default()))
+		.collect();
+	let sockets: Vec<_> = servers.iter().map(|s| s.socket.clone()).collect();
+	let (bad, report) = compare_ranges(
+		&sockets,
+		&path,
+		&whole,
+		size as u64,
+		Verification::Direct,
+		|_| Ok(()),
+	)
+	.unwrap();
+	drop(servers);
+	let chunk = CHUNK_BYTES as u64;
+	assert_eq!(
+		bad,
+		vec![
+			Range {
+				start: 0,
+				length: chunk,
+			},
+			Range {
+				start: 2 * chunk,
+				length: size as u64 - 2 * chunk,
+			},
+		]
+	);
+	assert_eq!(report.compared_bytes, size as u64);
+	assert_eq!(report.mismatched_bytes, size as u64 - chunk);
+	let server = Server::new(&temp, data.clone(), Behavior::default());
+	copy_parallel(
+		std::slice::from_ref(&server.socket),
+		&path,
+		&bad,
+		size as u64,
+		&temp.p("repair"),
+		&TransferOptions::default(),
+		|_| Ok(()),
+	)
+	.unwrap();
+	drop(server);
+	let server = Server::new(&temp, data.clone(), Behavior::default());
+	let (bad, _) = compare_ranges(
+		std::slice::from_ref(&server.socket),
+		&path,
+		&whole,
+		size as u64,
+		Verification::Direct,
+		|_| Ok(()),
+	)
+	.unwrap();
+	assert!(bad.is_empty());
+	assert_eq!(std::fs::read(&path).unwrap(), data);
+}
+#[test]
+fn final_compare_never_reports_success_after_a_source_error() {
+	let temp = Temp::new();
+	let data = source(8192);
+	let path = temp.target(8192);
+	std::fs::write(&path, &data).unwrap();
+	let server = Server::new(
+		&temp,
+		data,
+		Behavior {
+			truncate: true,
+			..Behavior::default()
+		},
+	);
+	assert!(
+		compare_ranges(
+			std::slice::from_ref(&server.socket),
+			&path,
+			&[Range {
+				start: 0,
+				length: 8192,
+			}],
+			8192,
+			Verification::Buffered,
+			|_| Ok(()),
+		)
+		.is_err()
+	);
+}
+#[test]
 fn small_buffer_budget_handles_multiple_persistence_groups() {
 	let temp = Temp::new();
 	let size = 68 * 1024 * 1024;
@@ -532,7 +724,7 @@ fn small_buffer_budget_handles_multiple_persistence_groups() {
 	let server = Server::new(&temp, data, Behavior::default());
 	let target = Arc::new(FaultTarget::new(&path));
 	let report = copy_inner(
-		&server.socket,
+		std::slice::from_ref(&server.socket),
 		target.clone(),
 		Probe::new(&path),
 		&[Range {

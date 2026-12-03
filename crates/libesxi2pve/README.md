@@ -49,7 +49,7 @@ fn main() -> libesxi2pve::Result<()> {
 }
 ```
 
-`execute=true` enables changes. `yes=false` requests terminal confirmation at startup and cutover. `start=false` leaves the target powered off. `start=true` requires `Config.health` or a custom Rust health check:
+`execute=true` enables changes. With `yes=false`, startup and cutover each allow three attempts to confirm in the terminal. `start=false` leaves the target powered off. `start=true` requires `Config.health` or a custom Rust health check:
 
 ```rust,ignore
 let migration = Migration::new(config).with_health_check(
@@ -66,7 +66,7 @@ let report = migration.run()?;
 
 Implement `my_service_is_ready` for your application. The CLI's built-in check uses Rust `TcpStream::connect_timeout`; an open TCP port does not prove database or application health.
 
-`Migration::run` releases its source lock and consolidates its snapshots at the end of the job. On transfer failure it deletes the target VM with the matching job ID. Cleanup errors are recorded in `RECOVERY.txt` and the event log. A verified target with `transfer_verified=true` is kept if only cleanup fails.
+`Migration::run` releases its source lock at the end of the job. It consolidates its snapshots only when `Config.remove_snapshots` is set; otherwise it records them as kept. On transfer failure it deletes the target VM with the matching job ID. Cleanup errors are recorded in `RECOVERY.txt` and the event log. A verified target with `transfer_verified=true` is kept if only cleanup fails.
 
 ## Modules
 
@@ -79,7 +79,7 @@ Implement `my_service_is_ready` for your application. The CLI's built-in check u
 | `san` | Read-only dm-multipath, VMware LVM, VMFS5/VMFS6 and local NBD file access |
 | `process` | Argument-array command execution, persistent stdout/stderr and timeouts |
 | `vmware` | VMX/VMDK parsing, CID chains and ESXi/PVE metadata |
-| `transfer` | Async NBD pipeline, balanced I/O, fsync, direct readback and controlled retries |
+| `transfer` | Async NBD pipeline over parallel readers, balanced I/O, fsync, direct readback, controlled retries and full comparison |
 | `disk` | NBD/QMP protocol helpers, logical range validation and copy compatibility entry point |
 | `json` | QEMU/QMP JSON parsing and encoding |
 | `sha256` | Streaming SHA-256 for disk consistency comparison |
@@ -105,7 +105,7 @@ Turkey tests cover dotted/dotless I, combining Unicode sequences, JSON/VMX/file 
 
 `Config.source_backend` defaults to `SourceBackend::Sshfs`. Set `SourceBackend::San` and fill `Config.san_luns` with the required dm-multipath WWIDs when using `Method::SnapshotIterative` with `DeltaEngine::Qemu`. SAN jobs temporarily protect matched PVE source devices as read-only and restore their original access flags on normal exit. [SAN source access and scope](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.md#san-source).
 
-`Config.transfer` holds `TransferOptions`. `max_depth` accepts 1..64 (default 16), `memory_bytes` accepts 16..1024 MiB (default 128 MiB), `verification` defaults to `Verification::Direct` and `read_timeout` defaults to 120 seconds. `transfer::copy` applies disjoint ranges from a frozen source and returns `TransferReport`; `disk::logical_copy` is a compatibility entry point using defaults. The caller must ensure a frozen source generation and exclusive target-writer ownership.
+`Config.transfer` holds `TransferOptions`. `max_depth` accepts 1..64 (default 16), `memory_bytes` accepts 16..1024 MiB (default 128 MiB), `verification` defaults to `Verification::Direct`, `read_timeout` defaults to 120 seconds and `source_readers` accepts 1..16 (default 4). `transfer::copy` applies disjoint ranges from a frozen source and returns `TransferReport`; `transfer::copy_parallel` does the same over several NBD sockets that export the same frozen source. `transfer::compare_ranges` compares source and target byte by byte and returns the mismatched ranges. `Config.final_compare` enables the full-disk comparison and verified repair after the final snapshot delta; `disk::logical_copy` is a compatibility entry point using defaults. The caller must ensure a frozen source generation and exclusive target-writer ownership.
 
 Workflow and record guarantees: [Transfer engine](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.md).
 

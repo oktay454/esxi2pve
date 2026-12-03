@@ -49,7 +49,7 @@ fn main() -> libesxi2pve::Result<()> {
 }
 ```
 
-`execute=true` değişiklikleri uygular. `yes=false` başlangıç ve geçiş için terminalde onay ister. `start=false` hedefi kapalı bırakır. `start=true`, `Config.health` veya aşağıdaki özel Rust denetimini gerektirir.
+`execute=true` değişiklikleri uygular. `yes=false` ile başlangıç ve geçiş onaylarının her birinde terminalde üç deneme hakkı vardır. `start=false` hedefi kapalı bırakır. `start=true`, `Config.health` veya aşağıdaki özel Rust denetimini gerektirir.
 
 ```rust,ignore
 let migration = Migration::new(config).with_health_check(
@@ -66,7 +66,7 @@ let report = migration.run()?;
 
 Bu ikinci parça uygulamaya özgü `my_service_is_ready` işlevini gösteren şematik örnektir. CLI'nin hazır denetimi Rust `TcpStream::connect_timeout` kullanır; açık TCP portu, veritabanının veya uygulamanın doğru çalıştığı anlamına gelmez.
 
-`Migration::run`, iş sonunda aldığı kaynak kilidini bırakır ve işin snapshotlarını birleştirir. Aktarım başarısızsa yalnız iş kimliği eşleşen hedef VM'yi siler. Temizlik hatalarını `RECOVERY.txt` ve olay günlüğüne işler. Yalnız temizlik başarısızsa `transfer_verified=true` olan hedef korunur.
+`Migration::run`, iş sonunda aldığı kaynak kilidini bırakır. İşin snapshotlarını yalnız `Config.remove_snapshots` açıksa birleştirir; aksi hâlde bırakıldıklarını kaydeder. Aktarım başarısızsa yalnız iş kimliği eşleşen hedef VM'yi siler. Temizlik hatalarını `RECOVERY.txt` ve olay günlüğüne işler. Yalnız temizlik başarısızsa `transfer_verified=true` olan hedef korunur.
 
 ## Modüller
 
@@ -79,7 +79,7 @@ Bu ikinci parça uygulamaya özgü `my_service_is_ready` işlevini gösteren şe
 | `san` | Salt okunur dm-multipath, VMware LVM, VMFS5/VMFS6 ve yerel NBD dosya erişimi |
 | `process` | Argüman dizileriyle komut yürütme, kalıcı stdout/stderr, zaman aşımı |
 | `vmware` | VMX/VMDK ayrıştırma, CID zinciri, PVE/ESXi metaverisi |
-| `transfer` | Eşzamansız NBD boru hattı, dengeli G/Ç, fsync, doğrudan geri okuma ve kontrollü tekrar |
+| `transfer` | Paralel okuyuculu eşzamansız NBD boru hattı, dengeli G/Ç, fsync, doğrudan geri okuma, kontrollü tekrar ve tam karşılaştırma |
 | `disk` | NBD/QMP yardımcıları, mantıksal bölge doğrulaması ve kopyalama uyumluluk girişi |
 | `json` | QEMU/QMP JSON ayrıştırma ve kodlama |
 | `sha256` | Akışlı SHA-256; disk tutarlılığı karşılaştırması |
@@ -105,7 +105,7 @@ Türkiye sınamaları, `i/İ` ve `ı/I` karakterlerini, birleşik Unicode yazım
 
 `Config.source_backend` varsayılan olarak `SourceBackend::Sshfs` kullanır. `SourceBackend::San` ile `Config.san_luns` alanına gerekli dm-multipath WWID'lerini verin ve `Method::SnapshotIterative` ile `DeltaEngine::Qemu` seçin. SAN çalıştırmaları eşleşen PVE kaynak aygıtlarının erişim bayraklarını geçici olarak salt okunur yapar ve normal çıkışta ilk değerleri geri yükler. [SAN kaynağı ve kapsamı](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.tr.md#san-kaynağı).
 
-`Config.transfer` alanı `TransferOptions` taşır. `max_depth` 1..64 (varsayılan 16), `memory_bytes` 16..1024 MiB (varsayılan 128 MiB), `verification` varsayılan `Verification::Direct` ve `read_timeout` varsayılan 120 saniyedir. `transfer::copy` donmuş kaynağın ayrık bölgelerini uygular ve `TransferReport` döndürür; `disk::logical_copy` varsayılan ayarlarla uyumluluk girişidir. Çağıran taraf kaynak neslini ve tek yazıcı sahipliğini sağlamalıdır.
+`Config.transfer` alanı `TransferOptions` taşır. `max_depth` 1..64 (varsayılan 16), `memory_bytes` 16..1024 MiB (varsayılan 128 MiB), `verification` varsayılan `Verification::Direct`, `read_timeout` varsayılan 120 saniye ve `source_readers` 1..16'dır (varsayılan 4). `transfer::copy` donmuş kaynağın ayrık bölgelerini uygular ve `TransferReport` döndürür; `transfer::copy_parallel` aynı donmuş kaynağı sunan birden çok NBD soketiyle aynı işi yapar. `transfer::compare_ranges` kaynak ile hedefi bayt bayt karşılaştırır ve uyuşmayan bölgeleri döndürür. `Config.final_compare`, son snapshot farkından sonra tam disk karşılaştırmasını ve doğrulamalı onarımı açar; `disk::logical_copy` varsayılan ayarlarla uyumluluk girişidir. Çağıran taraf kaynak neslini ve tek yazıcı sahipliğini sağlamalıdır.
 
 Akış ve kayıt güvenceleri: [Aktarım motoru](https://github.com/oktay454/esxi2pve/blob/main/docs/architecture.tr.md).
 

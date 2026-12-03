@@ -52,7 +52,11 @@ impl<E: CommandExecutor> Engine<E> {
 		if !mirror_needs_source && self.close_source_readers() {
 			self.cleanup_step(Self::unmount);
 			if !self.snapshots.is_empty() {
-				self.cleanup_step(Self::remove_snapshots);
+				if self.cfg.remove_snapshots {
+					self.cleanup_step(Self::remove_snapshots);
+				} else {
+					self.cleanup_step(Self::keep_snapshots);
+				}
 			}
 		}
 		// SAN'ın işlem içi NBD sunucuları aktarım işlevlerinden dönüşte kapanır.
@@ -177,6 +181,23 @@ impl<E: CommandExecutor> Engine<E> {
 			},
 			tr!("ESXi VM görevleri bitmeden zaman aşımı oluştu"),
 		)
+	}
+
+	/// `--remove-snapshots` verilmediğinde snapshotlara dokunmaz; yalnız kaydeder.
+	fn keep_snapshots(&mut self) -> Result<()> {
+		for (name, id) in self.snapshots.clone() {
+			let id = id.map(|id| id.to_string()).unwrap_or_default();
+			self.journal.resource("snapshot-kept", &[&id, &name])?;
+			self.journal.log(
+				"WARN",
+				&tr!(
+					"Snapshot ESXi'de bırakıldı: {name} (id={id})",
+					name = name,
+					id = id
+				),
+			)?;
+		}
+		Ok(())
 	}
 
 	fn remove_snapshots(&mut self) -> Result<()> {

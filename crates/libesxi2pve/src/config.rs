@@ -103,6 +103,12 @@ pub struct Config {
 	pub command_timeout: Duration,
 	pub iterations: u32,
 	pub convergence_mib: u64,
+	/// Son fark aktarımından sonra, hedef başlatılmadan önce bütün diski
+	/// donmuş kaynakla karşılaştırır ve yalnız uyuşmayan bölgeleri onarır.
+	pub final_compare: bool,
+	/// İş sonunda bu işin oluşturduğu ESXi snapshotlarını birleştirip siler.
+	/// Varsayılan kapalıdır; snapshotlar ESXi'de bırakılır ve kaydedilir.
+	pub remove_snapshots: bool,
 	pub delta_engine: DeltaEngine,
 	pub mirror_mib: u64,
 	pub max_read_latency_ms: u64,
@@ -143,6 +149,8 @@ impl Default for Config {
 			command_timeout: Duration::from_secs(86400),
 			iterations: 6,
 			convergence_mib: 64,
+			final_compare: false,
+			remove_snapshots: false,
 			delta_engine: DeltaEngine::Qemu,
 			mirror_mib: 64,
 			max_read_latency_ms: 25,
@@ -233,6 +241,12 @@ impl Config {
 		ensure(
 			matches!(self.bios.as_str(), "auto" | "seabios" | "ovmf"),
 			tr!("BIOS auto/seabios/ovmf olmalı"),
+		)?;
+		ensure(
+			!self.final_compare
+				|| (self.method == Method::SnapshotIterative
+					&& self.delta_engine == DeltaEngine::Qemu),
+			tr!("--final-compare, snapshot-iterative ve --delta-engine qemu gerektirir"),
 		)?;
 		ensure(
 			self.iterations <= 16 && self.ssh_port > 0,

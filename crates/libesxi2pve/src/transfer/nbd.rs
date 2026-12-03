@@ -36,7 +36,6 @@ pub(super) struct Reader {
 	body: Option<Body>,
 	next: u64,
 	timeout: Duration,
-	pub peak_pending: usize,
 }
 impl Reader {
 	pub fn connect(path: &Path, size: u64, timeout: Duration) -> Result<Self> {
@@ -52,7 +51,6 @@ impl Reader {
 			body: None,
 			next: 0,
 			timeout,
-			peak_pending: 0,
 		})
 	}
 	pub fn len(&self) -> usize {
@@ -83,7 +81,6 @@ impl Reader {
 			header,
 			position: 0,
 		});
-		self.peak_pending = self.peak_pending.max(self.len());
 		Ok(())
 	}
 	pub fn poll(&mut self) -> Result<Option<Reply>> {
