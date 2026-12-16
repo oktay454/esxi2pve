@@ -824,7 +824,7 @@ impl<E: CommandExecutor> Engine<E> {
 				),
 			)?;
 		}
-		self.check_san_images("plan")
+		self.check_san_images()
 	}
 	fn refresh_san(&mut self) -> Result<()> {
 		if self.san.is_some() {
@@ -850,16 +850,36 @@ impl<E: CommandExecutor> Engine<E> {
 			Ok((file, Some(reference)))
 		})
 	}
-	fn expose_san(&mut self, chain: san::Chain, label: &str, i: usize) -> Result<san::Image> {
-		let directory = self.journal.dir.join(format!("san-{label}-{i}"));
-		let socket = self.run.join("san-ext.sock");
+	/// Zinciri QEMU kullanmadan çözer ve özel NBD soketinde sunar. Çözülmüş
+	/// harita kurtarma ve inceleme için iş dizinine yazılır.
+	fn serve_san(
+		&mut self,
+		chain: san::Chain,
+		label: &str,
+		i: usize,
+		source: &str,
+	) -> Result<san::Served> {
+		let socket = self.run.join(format!("san-{label}-{i}.sock"));
+		let map = self
+			.journal
+			.dir
+			.join(format!("{label}-native-map-{i}.json"));
 		self.journal.resource(
 			"san-nbd-intent",
-			&[&socket.to_string_lossy(), &directory.to_string_lossy()],
+			&[&socket.to_string_lossy(), &map.to_string_lossy()],
 		)?;
-		chain.expose(directory, &socket)
+		let served = chain.serve(self.sizes[i], &socket, source)?;
+		if let Err(error) = process::write_private(&map, &served.map) {
+			let _ = served.close();
+			return Err(error);
+		}
+		Ok(served)
 	}
-	fn close_san<T>(&mut self, image: san::Image, result: Result<T>) -> Result<T> {
+	/// Her paralel okuyucu aynı yerel sunucuya ayrı bağlantı açar.
+	fn san_sockets(&self, image: &san::Served) -> Vec<PathBuf> {
+		vec![image.socket.clone(); self.cfg.transfer.source_readers]
+	}
+	fn close_san<T>(&mut self, image: san::Served, result: Result<T>) -> Result<T> {
 		let close = image.close();
 		if let Err(e) = &close {
 			self.journal.log("ERROR", &e.to_string())?;
@@ -877,37 +897,30 @@ impl<E: CommandExecutor> Engine<E> {
 			CommandSpec::new("qemu-img", args, self.cfg.command_timeout).in_directory(workdir),
 		)
 	}
-	fn check_san_capacity(&mut self, i: usize, image: &san::Image) -> Result<()> {
-		let info = self.image_cmd(
-			["info", "--output=json", "-f", "vmdk", &image.spec],
-			Some(&image.directory),
-		)?;
-		ensure(
-			json::parse(&info)?.get("virtual-size")?.integer()? == self.sizes[i],
-			tr!("QEMU SAN VMDK kapasitesi uyuşmuyor"),
-		)
-	}
-	fn check_san_images(&mut self, label: &str) -> Result<()> {
+	/// Her zincirin bütün ayırma tablolarını yerel olarak çözer; okunamayan
+	/// veya kapasitesi tutmayan zincir aktarımdan önce reddedilir.
+	fn check_san_images(&mut self) -> Result<()> {
 		for (i, path) in self.paths().iter().enumerate() {
-			let chain = self.san_chain(i, path, None)?;
-			let img = self.expose_san(chain, label, i)?;
-			let result = self.check_san_capacity(i, &img);
-			self.close_san(img, result)?;
+			self.san_chain(i, path, None)?.disk(self.sizes[i])?;
 		}
 		Ok(())
 	}
+	/// İşlem sonunda zinciri ve ayırma tablolarını yeniden okur; dosya
+	/// eşlemesi veya çözülmüş harita değiştiyse işlem başarısız sayılır.
 	fn recheck_san_chain(
 		&mut self,
 		i: usize,
 		source: &str,
 		parent: Option<&str>,
 		expected: &str,
+		digest: &str,
 	) -> Result<()> {
 		if let Some(san) = &mut self.san {
 			san.load()?;
 		}
+		let chain = self.san_chain(i, source, parent)?;
 		ensure(
-			self.san_chain(i, source, parent)?.fingerprint == expected,
+			chain.fingerprint == expected && chain.disk(self.sizes[i])?.digest() == digest,
 			tr!("Aktarım sırasında SAN VMDK dosyası veya ayırma haritası değişti"),
 		)
 	}
@@ -1443,12 +1456,11 @@ impl<E: CommandExecutor> Engine<E> {
 			san.load()?;
 			let chain = self.san_chain(i, source, None)?;
 			let fingerprint = chain.fingerprint.clone();
-			let image = self.expose_san(chain, "full", i)?;
-			let result = self
-				.check_san_capacity(i, &image)
-				.and_then(|()| self.copy_full_image(i, &image.spec, Some(&image.directory)));
+			let image = self.serve_san(chain, "full", i, source)?;
+			let digest = image.digest.clone();
+			let result = self.copy_full_san(i, &image);
 			self.close_san(image, result)?;
-			self.recheck_san_chain(i, source, None, &fingerprint)?;
+			self.recheck_san_chain(i, source, None, &fingerprint, &digest)?;
 		} else {
 			let local = self.local(source)?;
 			let d = self.validate(&local)?;
@@ -1469,6 +1481,24 @@ impl<E: CommandExecutor> Engine<E> {
 			Method::SnapshotIterative => self.cfg.delta_engine == DeltaEngine::Clone,
 			Method::Offline | Method::LiveMirror => false,
 		}
+	}
+	/// SAN tam kopyası: bütün disk yerel sunucudan parça doğrulamalı aktarım
+	/// hattıyla yazılır (SHA-256, fsync, geri okuma, kalıcı kayıt).
+	fn copy_full_san(&mut self, i: usize, image: &san::Served) -> Result<()> {
+		let ranges = [disk::Range {
+			start: 0,
+			length: self.sizes[i],
+		}];
+		let file = self.journal.dir.join(format!("full-ranges-{i}.json"));
+		process::write_private(&file, disk::encode_ranges(&ranges))?;
+		let sockets = self.san_sockets(image);
+		self.copy_ranges(
+			i,
+			&sockets,
+			&ranges,
+			&file.with_extension("verified.jsonl"),
+			true,
+		)
 	}
 	fn copy_full_image(&mut self, i: usize, source: &str, workdir: Option<&Path>) -> Result<()> {
 		let target = self.targets[i].path.clone();
@@ -1659,7 +1689,8 @@ impl<E: CommandExecutor> Engine<E> {
 	) -> Result<()> {
 		let fingerprint = vmware::chain_fingerprint(path, &self.mount)?;
 		let pool = self.start_nbd_pool(i, &path.to_string_lossy(), label, None)?;
-		let result = self.copy_ranges(i, &pool, ranges, verified);
+		let sockets = self.pool_sockets(&pool);
+		let result = self.copy_ranges(i, &sockets, ranges, verified, false);
 		let stopped = self.stop_nbd_pool(&pool);
 		result?;
 		stopped?;
@@ -1668,12 +1699,16 @@ impl<E: CommandExecutor> Engine<E> {
 			tr!("Aktarım sırasında kaynak descriptor zinciri değişti"),
 		)
 	}
+	fn pool_sockets(&self, pool: &[usize]) -> Vec<PathBuf> {
+		pool.iter().map(|&n| self.nbds[n].socket.clone()).collect()
+	}
 	fn copy_ranges(
 		&mut self,
 		i: usize,
-		pool: &[usize],
+		sockets: &[PathBuf],
 		ranges: &[disk::Range],
 		verified: &Path,
+		full: bool,
 	) -> Result<()> {
 		let options = self.cfg.transfer.clone();
 		if options.verification == crate::transfer::Verification::Buffered {
@@ -1684,22 +1719,28 @@ impl<E: CommandExecutor> Engine<E> {
 				),
 			)?;
 		}
-		let sockets: Vec<_> = pool.iter().map(|&n| self.nbds[n].socket.clone()).collect();
 		let target = self.targets[i].path.clone();
 		let planned = ranges.iter().map(|range| range.length).sum::<u64>();
-		self.journal.progress(
-			0,
-			planned,
-			&tr!(
+		let total = progress::format_bytes(planned as f64);
+		let headline = if full {
+			tr!(
+				"Disk {i}: tam aktarım; toplam {total}; kaynak okuma yolu {readers}",
+				i = i,
+				readers = sockets.len(),
+				total = total
+			)
+		} else {
+			tr!(
 				"Disk {i}: fark aktarımı; toplam {total}; kaynak okuma yolu {readers}",
 				i = i,
 				readers = sockets.len(),
-				total = progress::format_bytes(planned as f64)
-			),
-		)?;
+				total = total
+			)
+		};
+		self.journal.progress(0, planned, &headline)?;
 		let mut last_retries = 0;
 		let report = crate::transfer::copy_parallel(
-			&sockets,
+			sockets,
 			&target,
 			ranges,
 			self.sizes[i],
@@ -1824,9 +1865,19 @@ impl<E: CommandExecutor> Engine<E> {
 			&map,
 		)?;
 		let ranges = disk::map_ranges(&map, self.sizes[i])?;
+		let (file, bytes) = self.record_ranges(i, label, &ranges)?;
+		Ok((ranges, file, bytes))
+	}
+	/// Fark aralıklarını kaydeder; doğrulanmış parça kaydının yolunu döndürür.
+	fn record_ranges(
+		&mut self,
+		i: usize,
+		label: &str,
+		ranges: &[disk::Range],
+	) -> Result<(PathBuf, u64)> {
 		let bytes: u64 = ranges.iter().map(|r| r.length).sum();
 		let file = self.journal.dir.join(format!("{label}-ranges-{i}.json"));
-		process::write_private(&file, disk::encode_ranges(&ranges))?;
+		process::write_private(&file, disk::encode_ranges(ranges))?;
 		self.journal.log(
 			"INFO",
 			&tr!(
@@ -1835,7 +1886,7 @@ impl<E: CommandExecutor> Engine<E> {
 				bytes = bytes
 			),
 		)?;
-		Ok((ranges, file.with_extension("verified.jsonl"), bytes))
+		Ok((file.with_extension("verified.jsonl"), bytes))
 	}
 	fn replay_san(&mut self, i: usize, source: &str, label: &str) -> Result<u64> {
 		let parent = self.applied[i].clone();
@@ -1847,21 +1898,19 @@ impl<E: CommandExecutor> Engine<E> {
 			tr!("Son uygulanan SAN VMDK zinciri veya ayırma haritası değişti"),
 		)?;
 		let fingerprint = chain.fingerprint.clone();
-		let image = self.expose_san(chain, label, i)?;
+		let image = self.serve_san(chain, label, i, source)?;
+		let digest = image.digest.clone();
 		let result = (|| {
-			let (ranges, file, bytes) =
-				self.delta_ranges(i, &image.spec, label, Some(&image.directory))?;
+			let ranges = image.ranges.clone();
+			let (file, bytes) = self.record_ranges(i, label, &ranges)?;
 			if !ranges.is_empty() {
-				let pool = self.start_nbd_pool(i, &image.spec, label, Some(&image.directory))?;
-				let result = self.copy_ranges(i, &pool, &ranges, &file);
-				let stopped = self.stop_nbd_pool(&pool);
-				result?;
-				stopped?;
+				let sockets = self.san_sockets(&image);
+				self.copy_ranges(i, &sockets, &ranges, &file, false)?;
 			}
 			Ok(bytes)
 		})();
 		let bytes = self.close_san(image, result)?;
-		self.recheck_san_chain(i, source, Some(&parent), &fingerprint)?;
+		self.recheck_san_chain(i, source, Some(&parent), &fingerprint, &digest)?;
 		self.san_applied[i] = AppliedSan {
 			fingerprint,
 			parent: Some(parent),
@@ -2134,10 +2183,12 @@ impl<E: CommandExecutor> Engine<E> {
 					fingerprint == self.san_applied[i].fingerprint,
 					tr!("Son uygulanan SAN VMDK zinciri veya ayırma haritası değişti"),
 				)?;
-				let image = self.expose_san(chain, "compare", i)?;
-				let result = self.compare_disk(i, &image.spec, Some(&image.directory));
+				let image = self.serve_san(chain, "compare", i, path)?;
+				let digest = image.digest.clone();
+				let sockets = self.san_sockets(&image);
+				let result = self.compare_sockets(i, &sockets);
 				self.close_san(image, result)?;
-				self.recheck_san_chain(i, path, upstream.as_deref(), &fingerprint)?;
+				self.recheck_san_chain(i, path, upstream.as_deref(), &fingerprint, &digest)?;
 			} else {
 				let local = self.local(path)?;
 				self.validate(&local)?;
@@ -2153,13 +2204,13 @@ impl<E: CommandExecutor> Engine<E> {
 	}
 	fn compare_disk(&mut self, i: usize, source: &str, workdir: Option<&Path>) -> Result<()> {
 		let pool = self.start_nbd_pool(i, source, "compare", workdir)?;
-		let result = self.compare_with_pool(i, &pool);
+		let sockets = self.pool_sockets(&pool);
+		let result = self.compare_sockets(i, &sockets);
 		let stopped = self.stop_nbd_pool(&pool);
 		result?;
 		stopped
 	}
-	fn compare_with_pool(&mut self, i: usize, pool: &[usize]) -> Result<()> {
-		let sockets: Vec<_> = pool.iter().map(|&n| self.nbds[n].socket.clone()).collect();
+	fn compare_sockets(&mut self, i: usize, sockets: &[PathBuf]) -> Result<()> {
 		let target = self.targets[i].path.clone();
 		let size = self.sizes[i];
 		let verification = self.cfg.transfer.verification;
@@ -2181,7 +2232,7 @@ impl<E: CommandExecutor> Engine<E> {
 			)
 		};
 		let (bad, report) = crate::transfer::compare_ranges(
-			&sockets,
+			sockets,
 			&target,
 			&whole,
 			size,
@@ -2230,9 +2281,9 @@ impl<E: CommandExecutor> Engine<E> {
 			.journal
 			.dir
 			.join(format!("final-repair-{i}.verified.jsonl"));
-		self.copy_ranges(i, pool, &bad, &verified)?;
+		self.copy_ranges(i, sockets, &bad, &verified, false)?;
 		let (still, _) = crate::transfer::compare_ranges(
-			&sockets,
+			sockets,
 			&target,
 			&bad,
 			size,
@@ -2448,7 +2499,7 @@ impl<E: CommandExecutor> Engine<E> {
 		if self.san.is_some() {
 			self.refresh_san()?;
 			self.check_san_storage()?;
-			self.check_san_images("locked")?;
+			self.check_san_images()?;
 		}
 		self.phase("target_creation")?;
 		self.configure()?;

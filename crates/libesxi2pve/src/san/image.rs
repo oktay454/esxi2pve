@@ -1,22 +1,21 @@
-//! Translate verified ESXi descriptors into a private QEMU graph. VMFS paths
-//! and user-provided filenames never become QEMU file or protocol options.
+//! Verify ESXi descriptors read over FC and resolve the chain natively into one
+//! private NBD export. A QEMU graph of the same chain is built only by tests to
+//! cross-check the native reader; VMFS paths never become QEMU options.
 use super::{
 	datastore, le32, le64,
-	nbd::{MAX_FILES, Server},
+	nbd::{Exports, MAX_FILES, Server},
+	sparse::{self, Disk, ExtentKind, LayerExtent},
 	vmfs::FileView,
 };
+use crate::{Error, Result, ensure, sha256::Sha256, vmware};
+#[cfg(test)]
 use crate::{
-	Error, Result, ensure,
 	json::{self, Value},
 	process,
-	sha256::Sha256,
-	vmware,
 };
-use std::{
-	fs,
-	os::unix::fs::DirBuilderExt,
-	path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::{fs, os::unix::fs::DirBuilderExt};
 
 const MAX_DESCRIPTOR: usize = 128 * 1024;
 const MAX_LAYERS: usize = 19;
@@ -28,6 +27,14 @@ pub(crate) struct SourceFile {
 impl SourceFile {
 	pub fn size(&self) -> u64 {
 		self.file.size
+	}
+}
+impl sparse::Source for SourceFile {
+	fn size(&self) -> u64 {
+		self.file.size
+	}
+	fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+		self.file.read(offset, buf)
 	}
 }
 
@@ -44,7 +51,10 @@ struct Extent {
 	file: SourceFile,
 }
 struct Layer {
+	// QEMU çapraz denetim grafiği için tutulur.
+	#[cfg_attr(not(test), allow(dead_code))]
 	create_type: String,
+	#[cfg_attr(not(test), allow(dead_code))]
 	cid: u32,
 	parent_cid: u32,
 	extents: Vec<Extent>,
@@ -269,6 +279,64 @@ impl Chain {
 		})
 	}
 
+	/// Zinciri QEMU kullanmadan tek sanal diske çözer. Dosya numaraları
+	/// `expose` ile aynı sıradadır: tabandan üste, katman içinde extent sırası.
+	pub fn disk(self, size: u64) -> Result<Disk<SourceFile>> {
+		let layers = self.layers.len();
+		let mut runs = Vec::with_capacity(layers);
+		let mut file = self.layers.iter().map(|l| l.extents.len()).sum::<usize>();
+		for layer in &self.layers {
+			file -= layer.extents.len();
+			let extents: Vec<_> = layer
+				.extents
+				.iter()
+				.enumerate()
+				.map(|(n, extent)| {
+					let kind = match extent.kind.as_str() {
+						"VMFS" | "FLAT" => ExtentKind::Flat {
+							offset: extent.flat_offset.unwrap_or(0),
+						},
+						"VMFSSPARSE" => ExtentKind::VmfsSparse,
+						"SESPARSE" => ExtentKind::SeSparse,
+						_ => return Err(Error(tr!("SAN VMDK createType desteklenmiyor"))),
+					};
+					Ok(LayerExtent {
+						kind,
+						sectors: extent.sectors,
+						file: file + n,
+						source: &extent.file,
+					})
+				})
+				.collect::<Result<_>>()?;
+			runs.push(sparse::layer_runs(&extents, size)?);
+		}
+		ensure(
+			self.layers.last().is_some_and(|base| {
+				base.extents
+					.iter()
+					.all(|e| matches!(e.kind.as_str(), "VMFS" | "FLAT"))
+			}),
+			tr!("Yerel VMDK haritası tabanı kapsamıyor"),
+		)?;
+		let runs = sparse::resolve(runs, size)?;
+		let files = self
+			.layers
+			.into_iter()
+			.rev()
+			.flat_map(|layer| layer.extents.into_iter().map(|e| e.file))
+			.collect();
+		Ok(Disk { size, runs, files })
+	}
+
+	/// Zinciri yerel olarak çözer ve tek sanal disk olarak özel NBD
+	/// soketinde sunar. Aktarım ve karşılaştırma bu soketten okur.
+	pub fn serve(self, size: u64, socket: &Path, name: &str) -> Result<Served> {
+		Served::start(self.disk(size)?.boxed(), socket, name)
+	}
+
+	/// QEMU vmdk sürücüsüne aynı zinciri açan grafik; yalnız çapraz denetim
+	/// testlerinde kullanılır.
+	#[cfg(test)]
 	pub fn expose(self, directory: PathBuf, socket: &Path) -> Result<Image> {
 		fs::DirBuilder::new().mode(0o700).create(&directory)?;
 		let socket_name = uri_path(socket);
@@ -322,7 +390,7 @@ impl Chain {
 			// Then QEMU does not prepend a local directory to the extent URI.
 			parent = Some(name);
 		}
-		let server = Server::start(socket, files)?;
+		let server = Server::start(socket, Exports::Files(files))?;
 		Ok(Image {
 			directory,
 			spec: format!("json:{}", backing.encode()),
@@ -338,6 +406,7 @@ fn layer_digest(layer: &str, parent: &str) -> String {
 	digest.hex()
 }
 
+#[cfg(test)]
 fn uri_path(socket: &Path) -> String {
 	let mut encoded = String::new();
 	for &byte in socket.as_os_str().as_encoded_bytes() {
@@ -350,11 +419,47 @@ fn uri_path(socket: &Path) -> String {
 	encoded
 }
 
+/// Yerel çözülmüş, sunulan zincir.
+pub(crate) struct Served {
+	pub socket: PathBuf,
+	/// Üst katmanın değiştirdiği aralıklar.
+	pub ranges: Vec<crate::disk::Range>,
+	/// Çözülmüş haritanın SHA-256 özeti; işlem sonunda yeniden hesaplanır.
+	pub digest: String,
+	/// Kayıt için çözülmüş harita (JSON).
+	pub map: String,
+	server: Server,
+}
+impl Served {
+	pub(super) fn start(
+		disk: Disk<Box<dyn sparse::Source>>,
+		socket: &Path,
+		name: &str,
+	) -> Result<Self> {
+		let ranges = disk.top_ranges();
+		let digest = disk.digest();
+		let map = disk.encode();
+		let server = Server::start(socket, Exports::Disk(disk, name.into()))?;
+		Ok(Self {
+			socket: socket.into(),
+			ranges,
+			digest,
+			map,
+			server,
+		})
+	}
+	pub fn close(mut self) -> Result<()> {
+		self.server.close()
+	}
+}
+
+#[cfg(test)]
 pub(crate) struct Image {
 	pub directory: PathBuf,
 	pub spec: String,
 	server: Server,
 }
+#[cfg(test)]
 impl Image {
 	pub fn close(mut self) -> Result<()> {
 		self.server.close()

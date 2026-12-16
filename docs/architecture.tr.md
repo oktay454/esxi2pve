@@ -2,7 +2,7 @@
 
 [English](architecture.md) | [Türkçe](architecture.tr.md)
 
-Fark aktarım motoru, donmuş bir kaynak disk zincirinin seçilmiş mantıksal bölgelerini yerel ham dosyaya veya blok aygıtına uygular. QEMU disk biçimini çözümler; kaynak okumalarını, hedef yazmalarını, SHA-256 doğrulamasını ve kalıcı doğrulama kayıtlarını Rust yönetir. İlk tam kopya ve karşılaştırma QEMU üzerinden yürütülür.
+Fark aktarım motoru, donmuş bir kaynak disk zincirinin seçilmiş mantıksal bölgelerini yerel ham dosyaya veya blok aygıtına uygular. QEMU disk biçimini çözümler; kaynak okumalarını, hedef yazmalarını, SHA-256 doğrulamasını ve kalıcı doğrulama kayıtlarını Rust yönetir. SSHFS erişiminde ilk tam kopya ve karşılaştırma QEMU üzerinden yürütülür. SAN erişiminde VMDK zinciri yerel olarak çözülür ve QEMU kullanılmaz (bkz. [SAN kaynağı](#san-kaynağı)).
 
 ## İş akışı
 
@@ -94,8 +94,8 @@ ESXi üzerinden SSH ile VMX, descriptor, snapshot ve güç yönetimi
 PVE'deki salt okunur dm-multipath LUN'ları
     → GPT/MBR bölümü ve VMware LVM extent dizisi
     → VMFS5/VMFS6 dosya ve blok eşlemesi
-    → Yerel salt okunur NBD üzerinden VMDK extent'leri
-    → QEMU mantıksal disk ve fark haritası
+    → Yerel VMDK zincir çözümleme (VMFS/FLAT, VMFSSPARSE, SESPARSE)
+    → Özel salt okunur NBD soketinde tek sanal disk
     → Ham hedef, fsync, geri okuma ve doğrulama kaydı
 ```
 
@@ -103,7 +103,11 @@ PVE'deki salt okunur dm-multipath LUN'ları
 
 Her kaynak WWID PVE düğümünde bir dosya kilidiyle tutulur. Ana eşlemenin `blockdev --getro` ile okunan değeri, `--setro` öncesinde kaydedilir. Yazılabilir eşlemelerde `dmsetup` açık kullanıcıları denetler, kullanılmayan `kpartx` bölüm eşlemeleri kabul edilir. `blockdev` komutları açılmış kaynak aygıtına bağlı dosya tanımlayıcısını kullanır. Eşleme kimliği ve salt okunur bayrağı okuma sırasında yeniden denetlenir. Okuyucular kapandıktan sonra uygulama gereken `--setrw` veya `--setro` işlemini yapar ve `--getro` ile doğrular. Bir aygıttaki geri yükleme hatası diğer aygıtları durdurmaz.
 
-VMFS kaynak okumaları PVE sayfa önbelleğini atlayan `O_DIRECT` ile yapılır. Rust okuyucu dosya tanımlayıcılarını ve ayırma haritalarını çözümler. QEMU, özel iş dizinindeki doğrulanmış descriptor'lardan ve yerel NBD dosya sunucusundan VMDK zincirini açar. VMDK boyutları ve descriptor içerikleri SSH üzerinden görülen değerlerle karşılaştırılır. Donmuş nesillerin zinciri ve fiziksel eşleme parmak izi uygulama öncesinde ve sonrasında denetlenir. NBD sunucusu kendi işçilerinin bitmesini bekleyerek kapanır. `--io-memory-mib` mantıksal fark boru hattının bütçesidir. Yerel dosya NBD sunucusunun ayrı, istek başına 4 MiB ve bağlantı sayısıyla sınırlı tamponları bulunur.
+VMFS kaynak okumaları PVE sayfa önbelleğini atlayan `O_DIRECT` ile yapılır. Rust okuyucu dosya tanımlayıcılarını ve ayırma haritalarını çözümler. VMDK boyutları ve descriptor içerikleri SSH üzerinden görülen değerlerle karşılaştırılır. Ardından zincir yerel olarak çözülür: VMFSSPARSE (COWD) ve SESPARSE grain dizinleri ve tabloları bir kez okunur, her başvurunun sınırları denetlenir ve katmanlar üstten tabana, her girdisi bir dosya ofsetini veya sıfırı gösteren tek sıralı haritaya indirgenir. Ayrılmamış grain alttaki katmana düşer; SESPARSE sıfır ve SCSI-UNMAP grainleri, QEMU'nun VMDK sürücüsündeki gibi alttaki katmanı örter. Taban ham VMFS/FLAT extent olmalıdır. Bilinmeyen başlık değerleri, yeniden oynatılması gereken günlük veya dosya dışına başvuru işi durdurur. SESPARSE `reserved1` alanı 0 veya 0x200 olabilir; güncel ESXi donmuş katmanlarda da 0x200 yazar ve bu zincirler ESXi'de birleştirilmiş disklerle bayt bayt karşılaştırılarak doğrulanmıştır.
+
+Fark bölgeleri, haritada üst katmana ait (veri veya sıfır) girdilerdir; QEMU haritasındaki `depth=0` kuralıyla aynıdır. Her adımda bir özel NBD sunucusu haritayı varsayılan dışa aktarım adıyla sunar; her kaynak okuyucusu kendi bağlantısını açar ve okumalar doğrudan eşlenen VMFS bloklarına gider. Harita `ETİKET-native-map-N.json` dosyasına yazılır. Her adımdan sonra descriptor'lar, fiziksel eşleme parmak izi ve çözülmüş haritanın SHA-256 özeti yeniden hesaplanır ve değişmemiş olmalıdır. NBD sunucusu kendi işçilerinin bitmesini bekleyerek kapanır. `--io-memory-mib` mantıksal aktarım boru hattının bütçesidir. NBD sunucusunun ayrı, istek başına 4 MiB ve bağlantı sayısıyla sınırlı tamponları bulunur.
+
+Yerel okuyucu testlerde rastgele VMFSSPARSE/SESPARSE zincirlerinde ve VMFS5/VMFS6 görüntülerinde QEMU ile karşılaştırılır; SAN yolunda QEMU kullanılmaz.
 
 Desteklenen SAN düzenleri, 512 veya 4096 bayt mantıksal sektörlü GPT ve 512 bayt sektörlü birincil MBR bölümleri üzerindeki VMFS5/VMFS6 birimleridir. Çok LUN'lu birimler ve birden fazla veri deposundaki VM diskleri için bütün gerekli NAA/EUI tabanlı WWID'ler verilmelidir. VMDK için ham VMFS/FLAT extent'leri ile VMFSSPARSE ve SESPARSE farkları desteklenir. VMFS-L, VMFS6 kısmi TBZ (to-be-zeroed) maskeleri ve çözümlenemeyen yerleşimler hata ile durur.
 

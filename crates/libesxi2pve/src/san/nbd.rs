@@ -1,5 +1,9 @@
-//! Private fixed-newstyle NBD export of immutable VMFS file mappings.
-use super::image::SourceFile;
+//! Private fixed-newstyle NBD export of immutable VMFS file mappings, or of
+//! one natively resolved VMDK chain under the default (empty) export name.
+use super::{
+	image::SourceFile,
+	sparse::{Disk, Source},
+};
 use crate::{Error, Result, ensure};
 use std::{
 	fs,
@@ -25,6 +29,50 @@ pub(super) const MAX_FILES: usize = 32;
 /// Her paralel QEMU okuyucusu zincirdeki her dosya için ayrı bağlantı açar.
 const MAX_CLIENTS: usize = MAX_FILES * crate::transfer::MAX_SOURCE_READERS + 4;
 
+pub(super) enum Exports {
+	/// QEMU çapraz denetimi için `e0..eN` adlı ham dosyalar.
+	#[cfg_attr(not(test), allow(dead_code))]
+	Files(Vec<SourceFile>),
+	/// Yerel çözümlenmiş sanal disk; adı zincirin üst descriptor yoludur.
+	Disk(Disk<Box<dyn Source>>, String),
+}
+#[derive(Clone, Copy)]
+enum Export<'a> {
+	File(&'a SourceFile),
+	Disk(&'a Disk<Box<dyn Source>>, &'a str),
+}
+impl Export<'_> {
+	fn size(self) -> u64 {
+		match self {
+			Export::File(file) => file.file.size,
+			Export::Disk(disk, _) => disk.size,
+		}
+	}
+	fn read(self, offset: u64, buf: &mut [u8]) -> Result<()> {
+		match self {
+			Export::File(file) => file.file.read(offset, buf),
+			Export::Disk(disk, _) => disk.read(offset, buf),
+		}
+	}
+	fn name(&self) -> &str {
+		match self {
+			Export::File(file) => &file.remote,
+			Export::Disk(_, name) => name,
+		}
+	}
+}
+impl Exports {
+	fn find(&self, name: &[u8]) -> Option<Export<'_>> {
+		match self {
+			Exports::Files(files) => {
+				let value = std::str::from_utf8(name).ok()?.strip_prefix('e')?;
+				files.get(value.parse::<usize>().ok()?).map(Export::File)
+			}
+			Exports::Disk(disk, label) => name.is_empty().then_some(Export::Disk(disk, label)),
+		}
+	}
+}
+
 pub(super) struct Server {
 	socket: PathBuf,
 	stop: Arc<AtomicBool>,
@@ -32,11 +80,13 @@ pub(super) struct Server {
 	worker: Option<JoinHandle<()>>,
 }
 impl Server {
-	pub fn start(socket: &Path, files: Vec<SourceFile>) -> Result<Self> {
-		ensure(
-			(1..=MAX_FILES).contains(&files.len()),
-			tr!("SAN NBD dosya sayısı sınır dışında"),
-		)?;
+	pub fn start(socket: &Path, exports: Exports) -> Result<Self> {
+		if let Exports::Files(files) = &exports {
+			ensure(
+				(1..=MAX_FILES).contains(&files.len()),
+				tr!("SAN NBD dosya sayısı sınır dışında"),
+			)?;
+		}
 		let listener = UnixListener::bind(socket)?;
 		let stop = Arc::new(AtomicBool::new(false));
 		let error = Arc::new(Mutex::new(None));
@@ -47,7 +97,7 @@ impl Server {
 			.name("san-nbd".into())
 			.spawn(move || {
 				crate::i18n::with_language(lang, || {
-					if let Err(e) = serve(listener, files, &worker_stop, &worker_error) {
+					if let Err(e) = serve(listener, exports, &worker_stop, &worker_error) {
 						remember(&worker_error, e);
 					}
 				});
@@ -100,12 +150,12 @@ fn remember(error: &Mutex<Option<Error>>, cause: Error) {
 
 fn serve(
 	listener: UnixListener,
-	files: Vec<SourceFile>,
+	exports: Exports,
 	stop: &AtomicBool,
 	error: &Arc<Mutex<Option<Error>>>,
 ) -> Result<()> {
 	listener.set_nonblocking(true)?;
-	let files = Arc::new(files);
+	let files = Arc::new(exports);
 	let lang = crate::i18n::current_language();
 	let mut clients: Vec<(UnixStream, JoinHandle<()>)> = Vec::new();
 	let result = loop {
@@ -167,7 +217,7 @@ fn serve(
 
 fn session(
 	mut stream: UnixStream,
-	files: &[SourceFile],
+	files: &Exports,
 	errors: &Mutex<Option<Error>>,
 ) -> io::Result<()> {
 	stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -191,19 +241,19 @@ fn session(
 			|| !(1..=MAX_READ).contains(&len)
 			|| start
 				.checked_add(len as u64)
-				.is_none_or(|end| end > file.file.size)
+				.is_none_or(|end| end > file.size())
 		{
 			22u32 // EINVAL
 		} else {
 			data.resize(len, 0);
-			match file.file.read(start, &mut data) {
+			match file.read(start, &mut data) {
 				Ok(()) => 0,
 				Err(e) => {
 					remember(
 						errors,
 						Error(tr!(
 							"SAN NBD okuma hatası: {} @ {start}: {e}",
-							file.remote,
+							file.name(),
 							start = start,
 							e = e
 						)),
@@ -223,10 +273,7 @@ fn session(
 	}
 }
 
-fn negotiate<'a>(
-	stream: &mut UnixStream,
-	files: &'a [SourceFile],
-) -> io::Result<Option<&'a SourceFile>> {
+fn negotiate<'a>(stream: &mut UnixStream, files: &'a Exports) -> io::Result<Option<Export<'a>>> {
 	let mut hello = [0u8; 18];
 	hello[..8].copy_from_slice(b"NBDMAGIC");
 	hello[8..16].copy_from_slice(&OPTION_MAGIC.to_be_bytes());
@@ -252,7 +299,7 @@ fn negotiate<'a>(
 		match option {
 			1 => {
 				// EXPORT_NAME
-				let Some(file) = export(files, data) else {
+				let Some(file) = files.find(data) else {
 					return Ok(None);
 				};
 				stream.write_all(&export_info(file))?;
@@ -279,7 +326,7 @@ fn negotiate<'a>(
 					option_reply(stream, option, 0x8000_0003, &[])?;
 					continue;
 				}
-				if let Some(file) = export(files, &data[4..name_end]) {
+				if let Some(file) = files.find(&data[4..name_end]) {
 					let mut info = [0u8; 12];
 					info[2..].copy_from_slice(&export_info(file)); // NBD_INFO_EXPORT
 					option_reply(stream, option, 3, &info)?;
@@ -305,14 +352,9 @@ fn negotiate<'a>(
 	Ok(None)
 }
 
-fn export<'a>(files: &'a [SourceFile], name: &[u8]) -> Option<&'a SourceFile> {
-	let value = std::str::from_utf8(name).ok()?.strip_prefix('e')?;
-	let index = value.parse::<usize>().ok()?;
-	files.get(index)
-}
-fn export_info(file: &SourceFile) -> [u8; 10] {
+fn export_info(file: Export<'_>) -> [u8; 10] {
 	let mut bytes = [0u8; 10];
-	bytes[..8].copy_from_slice(&file.file.size.to_be_bytes());
+	bytes[..8].copy_from_slice(&file.size().to_be_bytes());
 	bytes[8..].copy_from_slice(&EXPORT_FLAGS.to_be_bytes());
 	bytes
 }

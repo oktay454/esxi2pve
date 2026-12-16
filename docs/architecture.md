@@ -2,7 +2,7 @@
 
 [English](architecture.md) | [Türkçe](architecture.tr.md)
 
-The delta transfer engine applies selected logical regions of a frozen source disk chain to a local raw file or block device. QEMU decodes the disk format; Rust manages source reads, target writes, SHA-256 verification and durable verification records. QEMU performs the initial full copy and comparison.
+The delta transfer engine applies selected logical regions of a frozen source disk chain to a local raw file or block device. QEMU decodes the disk format; Rust manages source reads, target writes, SHA-256 verification and durable verification records. Over SSHFS, QEMU performs the initial full copy and comparison. With SAN access, the VMDK chain is resolved natively and QEMU is not used (see [SAN source](#san-source)).
 
 ## Workflow
 
@@ -94,8 +94,8 @@ SSH to ESXi for VMX, descriptors, snapshots and power operations
 Read-only dm-multipath LUNs on PVE
     → GPT/MBR partition and VMware LVM extent order
     → VMFS5/VMFS6 file and block mapping
-    → VMDK extents over local read-only NBD
-    → QEMU logical disk and delta map
+    → Native VMDK chain resolution (VMFS/FLAT, VMFSSPARSE, SESPARSE)
+    → One virtual disk over a private read-only NBD socket
     → Raw target, fsync, readback and verification record
 ```
 
@@ -103,7 +103,11 @@ Read-only dm-multipath LUNs on PVE
 
 A node-local file lock protects each source WWID. The application records the map's `blockdev --getro` value before running `--setro`. For writable maps it checks open users with `dmsetup` and accepts unused `kpartx` partition mappings. `blockdev` acts on the open source device via its file descriptor. The reader rechecks map identity and read-only status during the job. After readers finish, the application uses `--setrw` or `--setro` as needed and verifies the original mode with `--getro`. It attempts restoration for every device independently.
 
-VMFS source reads use `O_DIRECT` to bypass the PVE page cache. The Rust reader resolves file descriptors and allocation maps. QEMU opens the VMDK chain using verified descriptors in the private job directory and the local NBD file server. VMDK extent sizes and descriptor contents are checked against the SSH view. The frozen chain and physical allocation fingerprint are checked before and after its data is applied. The NBD server waits for its workers to exit during shutdown. `--io-memory-mib` governs the logical delta pipeline. The local file NBD server has separate buffers bounded by 4 MiB per request and its connection limit.
+VMFS source reads use `O_DIRECT` to bypass the PVE page cache. The Rust reader resolves file descriptors and allocation maps. VMDK extent sizes and descriptor contents are checked against the SSH view. The chain is then resolved natively: VMFSSPARSE (COWD) and SESPARSE grain directories and tables are read once, every reference is bounds-checked, and the layers are folded top to base into one sorted map whose entries point to a file offset or to zeros. An unallocated grain falls through to the layer below; SESPARSE zero and SCSI-UNMAP grains hide the layer below, as in QEMU's VMDK driver. The base must be a raw VMFS/FLAT extent. Unknown header values, a journal that still needs replay or references outside the file stop the job. SESPARSE `reserved1` may be 0 or 0x200; current ESXi writes 0x200 in frozen layers as well, and such chains were checked byte by byte against disks consolidated on ESXi.
+
+The delta ranges are the map entries owned by the top layer (data or zero), the same rule as `depth=0` in a QEMU map. One private NBD server per step exports the map under the default export name; each source reader opens its own connection and reads go straight to the mapped VMFS blocks. The map is written to `LABEL-native-map-N.json`. After each step the descriptors, physical allocation fingerprint and a SHA-256 digest of the resolved map are computed again and must be unchanged. The NBD server waits for its workers to exit during shutdown. `--io-memory-mib` governs the logical transfer pipeline. The NBD server has separate buffers bounded by 4 MiB per request and its connection limit.
+
+The native reader is checked in tests against QEMU on random VMFSSPARSE/SESPARSE chains and on VMFS5/VMFS6 images; QEMU is not used on the SAN path.
 
 Supported SAN layouts are VMFS5/VMFS6 on GPT with 512- or 4096-byte logical sectors and on primary MBR partitions with 512-byte sectors. Supply all required NAA/EUI-based WWIDs for multi-LUN volumes and VM disks on multiple datastores. Supported VMDK formats include raw VMFS/FLAT extents and VMFSSPARSE and SESPARSE delta extents. VMFS-L, partial VMFS6 TBZ (to-be-zeroed) bitmaps and unrecognized layouts fail with an error.
 

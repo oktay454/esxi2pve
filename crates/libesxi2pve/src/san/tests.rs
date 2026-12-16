@@ -656,6 +656,17 @@ fn qemu_san_base_and_both_sparse_layers() {
 		);
 		image.close().unwrap();
 		let mut expected = vec![b'P'; SIZE as usize];
+		let base = load(&fs, "base.vmdk", None).unwrap().disk(SIZE).unwrap();
+		let mut native = vec![0; SIZE as usize];
+		base.read(0, &mut native).unwrap();
+		assert_eq!(native, expected);
+		assert_eq!(
+			base.top_ranges(),
+			vec![disk::Range {
+				start: 0,
+				length: SIZE
+			}]
+		);
 		for (i, (name, parent)) in [("cow.vmdk", "base.vmdk"), ("se.vmdk", "cow.vmdk")]
 			.into_iter()
 			.enumerate()
@@ -694,6 +705,12 @@ fn qemu_san_base_and_both_sparse_layers() {
 				expected[mib..mib + 4096].fill(b'B');
 				expected[mib + mib / 2..mib + mib / 2 + 4096].fill(0);
 			}
+			// Yerel çözümleyici QEMU ile aynı fark aralıklarını ve içeriği vermeli.
+			let disk = load(&fs, name, Some(parent)).unwrap().disk(SIZE).unwrap();
+			assert_eq!(disk.top_ranges(), ranges);
+			let mut native = vec![0; SIZE as usize];
+			disk.read(0, &mut native).unwrap();
+			assert_eq!(native, expected);
 			let logical = t.0.join(format!("{tag}.sock"));
 			let mut daemon = ChildServer(
 				Command::new("qemu-nbd")
@@ -733,6 +750,92 @@ fn qemu_san_base_and_both_sparse_layers() {
 			assert!(!socket.exists());
 			assert_eq!(fs::read(&target).unwrap(), expected);
 		}
+	}
+}
+
+/// Yerel sunucu, aktarım hattına ve son karşılaştırmaya birden çok paralel
+/// bağlantıyla zinciri sunar; harita özeti zincir değişmedikçe aynı kalır.
+#[test]
+fn native_san_export_feeds_parallel_transfer_and_compare() {
+	let t = Temp::new();
+	for version in [5, 6] {
+		let fs = make_vmfs(&t.0.join(format!("n{version}.img")), version, 20);
+		let mut expected = vec![b'P'; SIZE as usize];
+		let mib = MIB as usize;
+		expected[mib..mib + 4096].fill(b'B');
+		expected[mib + mib / 2..mib + mib / 2 + 4096].fill(0);
+		let first = load(&fs, "se.vmdk", Some("cow.vmdk")).unwrap();
+		let socket = t.0.join(format!("n{version}.sock"));
+		let served = first.serve(SIZE, &socket, "se.vmdk").unwrap();
+		assert_eq!(
+			served.ranges,
+			vec![
+				disk::Range {
+					start: MIB,
+					length: 4096
+				},
+				disk::Range {
+					start: MIB + MIB / 2,
+					length: 4096
+				}
+			]
+		);
+		let again = load(&fs, "se.vmdk", Some("cow.vmdk"))
+			.unwrap()
+			.disk(SIZE)
+			.unwrap();
+		assert_eq!(again.digest(), served.digest);
+		let target = t.0.join(format!("n{version}.raw"));
+		File::create(&target).unwrap().set_len(SIZE).unwrap();
+		let sockets = vec![socket.clone(); 3];
+		let options = transfer::TransferOptions {
+			source_readers: 3,
+			..Default::default()
+		};
+		transfer::copy_parallel(
+			&sockets,
+			&target,
+			&[disk::Range {
+				start: 0,
+				length: SIZE,
+			}],
+			SIZE,
+			&t.0.join(format!("n{version}.verified.jsonl")),
+			&options,
+			|_| Ok(()),
+		)
+		.unwrap();
+		assert_eq!(fs::read(&target).unwrap(), expected);
+		let whole = [disk::Range {
+			start: 0,
+			length: SIZE,
+		}];
+		let (bad, _) = transfer::compare_ranges(
+			&sockets,
+			&target,
+			&whole,
+			SIZE,
+			options.verification,
+			|_| Ok(()),
+		)
+		.unwrap();
+		assert!(bad.is_empty());
+		// Hedefteki bir bozulma karşılaştırmada tam yerinden bulunur.
+		let damaged = File::options().write(true).open(&target).unwrap();
+		damaged.write_all_at(b"x", 3 * MIB + 7).unwrap();
+		let (bad, _) = transfer::compare_ranges(
+			&sockets,
+			&target,
+			&whole,
+			SIZE,
+			options.verification,
+			|_| Ok(()),
+		)
+		.unwrap();
+		assert_eq!(bad.len(), 1);
+		assert!(bad[0].start <= 3 * MIB + 7 && 3 * MIB + 7 < bad[0].start + bad[0].length);
+		served.close().unwrap();
+		assert!(!socket.exists());
 	}
 }
 

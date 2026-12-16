@@ -4,6 +4,7 @@ mod image;
 mod lvm;
 mod mode;
 mod nbd;
+mod sparse;
 mod vmfs;
 
 use crate::{
@@ -23,8 +24,10 @@ use std::{
 };
 use vmfs::Vmfs;
 
+#[cfg(test)]
+pub(crate) use image::Image;
 use image::SourceFile;
-pub(crate) use image::{Chain, FileKind, Image};
+pub(crate) use image::{Chain, FileKind, Served};
 
 fn le16(b: &[u8], i: usize) -> u16 {
 	u16::from_le_bytes(b[i..i + 2].try_into().expect("VMFS u16 field"))
