@@ -26,7 +26,7 @@ Help, errors, confirmations, descriptive logs and recovery notes are translated.
 
 ```toml
 [dependencies]
-libesxi2pve = "0.2.0"
+libesxi2pve = "0.3.0"
 ```
 
 ```rust,no_run

@@ -26,7 +26,7 @@ Yardım, hatalar, onaylar, açıklayıcı günlük ve kurtarma metni çevrilir. 
 
 ```toml
 [dependencies]
-libesxi2pve = "0.2.0"
+libesxi2pve = "0.3.0"
 ```
 
 ```rust,no_run
