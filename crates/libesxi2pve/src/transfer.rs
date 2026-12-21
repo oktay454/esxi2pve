@@ -17,8 +17,8 @@ use std::{
 	os::unix::fs::{FileExt, OpenOptionsExt},
 	path::{Path, PathBuf},
 	sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
+		Arc, Mutex,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 		mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
 	},
 	thread,
@@ -30,6 +30,17 @@ const GROUP_ITEMS: usize = 4096;
 const MAX_RETRIES: u64 = 3;
 /// Aynı donmuş kaynak için açılabilecek bağımsız NBD okuma yolu üst sınırı.
 pub const MAX_SOURCE_READERS: usize = 16;
+/// SHA-256 ve geri okuma işçisi üst sınırı (yazma ve doğrulama için ayrı ayrı).
+const MAX_HASH_WORKERS: usize = 8;
+
+/// Özet hesabı CPU sınırlıdır; çekirdeklerin yarısına kadar, en fazla
+/// [`MAX_HASH_WORKERS`] işçi kullanılır. Doğrulama sırası işçi sayısından
+/// bağımsızdır.
+fn hash_workers() -> usize {
+	thread::available_parallelism()
+		.map_or(1, |n| n.get() / 2)
+		.clamp(1, MAX_HASH_WORKERS)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verification {
 	Direct,
@@ -293,9 +304,12 @@ fn send_event(events: &mpsc::Sender<Event>, event: Event) -> Result<()> {
 		.send(event)
 		.map_err(|_| Error(tr!("Aktarım olay kanalı kapandı")))
 }
+/// Birden çok yazıcı aynı giriş kanalını paylaşır. Her parça tek yazıcıya
+/// düşer: özeti yazmadan önce hesaplanır, ayrık ofsete yazılır ve grubu
+/// ancak yazma tamamlandıktan sonra kalıcılaştırıcıya gider.
 fn write_stage(
 	target: &dyn Target,
-	input: Receiver<Input>,
+	input: &Mutex<Receiver<Input>>,
 	groups: SyncSender<Vec<Written>>,
 	events: mpsc::Sender<Event>,
 	stop: &AtomicBool,
@@ -306,7 +320,11 @@ fn write_stage(
 		if stop.load(Ordering::Acquire) {
 			return Ok(());
 		}
-		let packet = match input.recv_timeout(Duration::from_millis(100)) {
+		let received = input
+			.lock()
+			.map_err(|_| Error(tr!("Aktarım G/Ç işçisi beklenmedik şekilde durdu")))?
+			.recv_timeout(Duration::from_millis(100));
+		let packet = match received {
 			Ok(Input::Data(packet)) => Some(packet),
 			Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => {
 				if !group.is_empty() {
@@ -388,6 +406,7 @@ fn commit_stage(
 	stop: &AtomicBool,
 	journal: &Path,
 	mode: Verification,
+	workers: usize,
 ) -> Result<()> {
 	let mut records = OpenOptions::new()
 		.create(true)
@@ -424,13 +443,13 @@ fn commit_stage(
 		let mut journal_ms = 0.0;
 		let mut bytes = 0;
 		let mut verified = Vec::with_capacity(group.len());
-		for chunk in &group {
+		let started = Instant::now();
+		let readback = read_back(target, &group, workers)?;
+		verify_ms += milliseconds(started);
+		for (chunk, actual) in group.iter().zip(readback) {
 			if stop.load(Ordering::Acquire) {
 				return Ok(());
 			}
-			let started = Instant::now();
-			let actual = sha256::digest(&target.read(chunk.offset, chunk.length)?);
-			verify_ms += milliseconds(started);
 			let mut attempt = 0;
 			if actual != chunk.hash {
 				retry_count += 1;
@@ -560,6 +579,55 @@ fn commit_stage(
 		)?;
 	}
 }
+/// `fsync` edilmiş bir grubun parçalarını paralel geri okur ve özetler.
+/// Sonuçlar grup sırasıyla döner; herhangi bir okuma hatası grubu durdurur.
+fn read_back(target: &dyn Target, group: &[Written], workers: usize) -> Result<Vec<String>> {
+	let workers = workers.clamp(1, group.len().max(1));
+	if workers == 1 {
+		return group
+			.iter()
+			.map(|chunk| Ok(sha256::digest(&target.read(chunk.offset, chunk.length)?)))
+			.collect();
+	}
+	let next = AtomicUsize::new(0);
+	let language = crate::i18n::current_language();
+	let mut hashes = vec![String::new(); group.len()];
+	thread::scope(|scope| {
+		let handles: Vec<_> = (0..workers)
+			.map(|_| {
+				scope.spawn(|| -> Result<Vec<(usize, String)>> {
+					let _language = crate::i18n::enter_language(language);
+					let mut done = Vec::new();
+					loop {
+						let i = next.fetch_add(1, Ordering::Relaxed);
+						let Some(chunk) = group.get(i) else {
+							return Ok(done);
+						};
+						done.push((i, sha256::digest(&target.read(chunk.offset, chunk.length)?)));
+					}
+				})
+			})
+			.collect();
+		let mut first = None;
+		for handle in handles {
+			match handle.join() {
+				Ok(Ok(done)) => {
+					for (i, hash) in done {
+						hashes[i] = hash;
+					}
+				}
+				Ok(Err(error)) => {
+					first.get_or_insert(error);
+				}
+				Err(_) => {
+					first.get_or_insert(Error(tr!("Aktarım G/Ç işçisi beklenmedik şekilde durdu")));
+				}
+			}
+		}
+		first.map_or(Ok(()), Err)
+	})?;
+	Ok(hashes)
+}
 fn worker<F>(events: mpsc::Sender<Event>, action: F)
 where
 	F: FnOnce() -> Result<()>,
@@ -676,28 +744,38 @@ fn copy_inner(
 		.collect::<Result<Vec<_>>>()?;
 	let mut peak_in_flight = 0usize;
 	let stop = AtomicBool::new(false);
-	let (input, inputs) = mpsc::sync_channel(8);
+	let workers = hash_workers();
+	let (input, inputs) = mpsc::sync_channel(8.max(2 * workers));
+	let inputs = Mutex::new(inputs);
 	let (groups, batches) = mpsc::sync_channel(1);
 	let (events, receiver) = mpsc::channel();
 	thread::scope(|scope| {
-		let target_write = target.clone();
 		let target_commit = target.clone();
-		let write_events = events.clone();
 		let commit_events = events.clone();
 		let stop_ref = &stop;
+		let inputs_ref = &inputs;
 		let language = crate::i18n::current_language();
-		let writer = scope.spawn(move || {
-			let _language = crate::i18n::enter_language(language);
-			worker(write_events.clone(), || {
-				write_stage(
-					target_write.as_ref(),
-					inputs,
-					groups,
-					write_events,
-					stop_ref,
-				)
+		let writers: Vec<_> = (0..workers)
+			.map(|_| {
+				let target_write = target.clone();
+				let write_events = events.clone();
+				let groups = groups.clone();
+				scope.spawn(move || {
+					let _language = crate::i18n::enter_language(language);
+					worker(write_events.clone(), || {
+						write_stage(
+							target_write.as_ref(),
+							inputs_ref,
+							groups,
+							write_events,
+							stop_ref,
+						)
+					})
+				})
 			})
-		});
+			.collect();
+		// Kalıcılaştırıcı, bütün yazıcıların grup göndericileri kapanınca biter.
+		drop(groups);
 		let committer = scope.spawn(move || {
 			let _language = crate::i18n::enter_language(language);
 			worker(commit_events.clone(), || {
@@ -708,6 +786,7 @@ fn copy_inner(
 					stop_ref,
 					journal,
 					options.verification,
+					workers,
 				)
 			})
 		});
@@ -923,9 +1002,14 @@ fn copy_inner(
 		})();
 		stop.store(true, Ordering::Release);
 		// Bloke edebilen yerel işler gerçekten bitmeden dönülmez.
-		let writer_result = writer.join();
+		// Her yazıcı ayrı ayrı beklenir; biri hata verse de diğerleri sahipsiz kalmaz.
+		let joined: Vec<bool> = writers
+			.into_iter()
+			.map(|writer| writer.join().is_ok())
+			.collect();
+		let writers_ok = joined.iter().all(|&ok| ok);
 		let committer_result = committer.join();
-		if writer_result.is_err() || committer_result.is_err() {
+		if !writers_ok || committer_result.is_err() {
 			return Err(Error(tr!("Aktarım G/Ç işçisi beklenmedik şekilde durdu")));
 		}
 		if let Err(error) = &result {
